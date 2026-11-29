@@ -5,7 +5,7 @@
 //                                  Mac, each window is saved (encrypted) first and sent when the Mac is reachable
 // Every state change is published to the Electron main process (pill + tray) when running on desktop,
 // and window.__sutraRecorder lets the main process start/stop with a user gesture (see electron/main.ts).
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { detectCaptureCapability } from "../local/captureCapability";
 import { createCaptureProvider, SYSTEM_AUDIO_DENIED_MESSAGE } from "../capture/CaptureProvider";
 import { MeetingController } from "../capture/meetingCapture";
@@ -33,7 +33,6 @@ export interface RecorderState {
   /** The meeting app being recorded ("Google Chrome"), when known. */
   app: string | null;
   mode: "meeting" | "mic" | null;
-  level: number;
   turns: any[];
   inflight: number;
   error: string | null;
@@ -60,7 +59,7 @@ interface Recorder {
 interface ActiveSession { stop(): Promise<void>; teardown(): void; useScreen?(track: MediaStreamTrack): Promise<void> }
 
 const INITIAL: RecorderState = {
-  status: "idle", capture: "idle", saving: 0, startedAt: null, app: null, mode: null, level: 0, turns: [], inflight: 0,
+  status: "idle", capture: "idle", saving: 0, startedAt: null, app: null, mode: null, turns: [], inflight: 0,
   error: null, notice: null, sessionId: null, lastConversationId: null, askProject: false,
 };
 
@@ -73,6 +72,21 @@ export const withStatus = (s: RecorderState): RecorderState =>
   ({ ...s, status: s.capture !== "idle" ? s.capture : s.saving > 0 ? "processing" : "idle" });
 
 const Ctx = createContext<Recorder | null>(null);
+
+// The live input level changes ~8×/s for the whole recording. It lives outside the recorder's state so
+// only the meter reads it: in state it re-rendered every screen (sidebar, open meeting, graph) 8×/s.
+const levelSubs = new Set<() => void>();
+let levelNow = 0;
+function setLevel(v: number): void {
+  if (v === levelNow) return;
+  levelNow = v;
+  for (const f of levelSubs) f();
+}
+const subscribeLevel = (f: () => void) => { levelSubs.add(f); return () => { levelSubs.delete(f); }; };
+/** The live input level in [0,1] while recording (0 otherwise). */
+export function useRecorderLevel(): number {
+  return useSyncExternalStore(subscribeLevel, () => levelNow, () => 0);
+}
 
 export function useRecorder(): Recorder {
   const r = useContext(Ctx);
@@ -118,12 +132,18 @@ export function RecorderProvider({ children }: { children: ReactNode }) {
   // Keep the screen (and, on Android, the mic service) alive while recording.
   useWakeLock(state.capture === "recording");
 
-  // Level meter → state at ~8 Hz while recording (not on every audio chunk).
+  // Level meter at ~8 Hz while recording (not on every audio chunk): to the meter in this window and to
+  // the pill (see useRecorderLevel). Rounded so small jitter sends nothing.
   useEffect(() => {
-    if (state.capture !== "recording") { patch({ level: 0 }); return; }
-    const t = setInterval(() => patch({ level: level.current }), 125);
+    if (state.capture !== "recording") { setLevel(0); desktop?.recorder.level?.(0); return; }
+    let sent = -1;
+    const t = setInterval(() => {
+      const v = Math.round(level.current * 200) / 200;
+      setLevel(v);
+      if (v !== sent) { sent = v; desktop?.recorder.level?.(v); }
+    }, 125);
     return () => clearInterval(t);
-  }, [state.capture, patch]);
+  }, [state.capture]);
 
   const finished = useCallback(async (sid: number) => {
     const cid = await api.conversationForSession(sid).catch(() => null);
@@ -292,11 +312,11 @@ export function RecorderProvider({ children }: { children: ReactNode }) {
     return () => { delete (window as any).__sutraRecorder; };
   }, [start, stop]);
 
-  // Desktop: publish the snapshot the pill + tray render (levels are rounded so small jitter is cheap).
-  const publishKey = `${state.askProject}|${state.status}|${state.startedAt}|${state.app}|${state.lastConversationId}|${state.error}|${Math.round(state.level * 200)}`;
+  // Desktop: publish the snapshot the pill + tray render, only when it changes (the level goes separately).
+  const publishKey = `${state.askProject}|${state.status}|${state.startedAt}|${state.app}|${state.lastConversationId}|${state.error}`;
   useEffect(() => {
     desktop?.recorder.publish({
-      status: state.status, startedAt: state.startedAt, app: state.app, level: state.level,
+      status: state.status, startedAt: state.startedAt, app: state.app,
       conversationId: state.lastConversationId, error: state.error, askProject: state.askProject,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps

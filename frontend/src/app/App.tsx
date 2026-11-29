@@ -10,6 +10,7 @@ import { syncNativeChrome } from "../lib/nativeChrome";
 import { startPairingRuntime } from "../pairing/runtime";
 import { AskAll } from "./AskAll";
 import { DownloadChip } from "./DownloadChip";
+import { ErrorBoundary, reportError } from "./ErrorBoundary";
 import { useIntegrations } from "./integrations";
 import { Home, PhoneSetup } from "./Home";
 import { LiveView } from "./LiveView";
@@ -28,7 +29,9 @@ const GraphPage = lazy(() => import("./graph/GraphPage").then((m) => ({ default:
 export default function App() {
   return (
     <RecorderProvider>
-      <Shell />
+      <ErrorBoundary scope="app">
+        <Shell />
+      </ErrorBoundary>
     </RecorderProvider>
   );
 }
@@ -53,6 +56,15 @@ function Shell() {
   useEffect(() => {
     if (phone) void api.getSettings().then((s) => setPairingSetup(!!(s as Record<string, unknown>)["setup_pairing"])).catch(() => setPairingSetup(true));
   }, [phone]);
+
+  // Errors nothing caught (a failed promise, an exception in a handler) go to the log, not into the void.
+  useEffect(() => {
+    const onError = (e: ErrorEvent) => reportError("error", e.error ?? e.message);
+    const onRejection = (e: PromiseRejectionEvent) => reportError("unhandled-rejection", e.reason);
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => { window.removeEventListener("error", onError); window.removeEventListener("unhandledrejection", onRejection); };
+  }, []);
 
   // Desktop: the main process can deep-link us (pill "Open", tray).
   useEffect(() => desktop?.onNavigate((p) => nav(p)), [nav]);
@@ -111,6 +123,7 @@ function Shell() {
     <div className={`shell${detail ? " detail" : ""}`}>
       <Sidebar onOpenSettings={() => { setSettingsSection(undefined); setSettingsOpen(true); }} />
       <main className="pane">
+        <ErrorBoundary scope="screen" resetKey={pathname}>
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/m/:id" element={<MeetingView />} />
@@ -121,6 +134,7 @@ function Shell() {
           <Route path="/graph" element={<Suspense fallback={null}><GraphPage /></Suspense>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </ErrorBoundary>
       </main>
       {settingsOpen && <SettingsSheet initialSection={settingsSection} onClose={() => setSettingsOpen(false)} />}
       <ProjectAsk />

@@ -22,6 +22,13 @@ export function Pill() {
   return st.notch ? <NotchIsland st={st} notch={st.notch} /> : <FloatingPill st={st} />;
 }
 
+/** The level meter. The level arrives on its own (~8×/s), so only these bars redraw. */
+function LiveBars() {
+  const [level, setLevel] = useState(0);
+  useEffect(() => desktop?.pill.onLevel?.(setLevel), []);
+  return <LevelBars level={level} />;
+}
+
 function FloatingPill({ st }: { st: PillState }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const now = useNow(st.mode === "recording", 500);
@@ -59,7 +66,7 @@ function FloatingPill({ st }: { st: PillState }) {
             <>
               <span className="live-dot" />
               <span className="clock">{started ? clock(now - started) : "0:00"}</span>
-              <LevelBars level={st.recorder.level ?? 0} />
+              <LiveBars />
               {st.app && <span className="what" style={{ marginLeft: 0 }}>{st.app}</span>}
               <button className="pill-btn" onClick={() => act("stop")} disabled={st.recorder.status === "starting"}>
                 <Square size={12} fill="currentColor" /> Stop
@@ -148,7 +155,7 @@ function NotchIsland({ st, notch }: { st: PillState; notch: { width: number; hei
     </>;
   } else if (s.mode === "recording") {
     left = <><span className="live-dot" /><span className="ni-clock">{time}</span></>;
-    right = <LevelBars level={s.recorder.level ?? 0} />;
+    right = <LiveBars />;
     lead = <span className="ni-lead rec"><span className="live-dot" /></span>;
     title = `Recording · ${time}`; sub = s.app ?? "Microphone";
     actions = <>

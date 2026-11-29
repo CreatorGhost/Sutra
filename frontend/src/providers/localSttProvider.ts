@@ -6,7 +6,7 @@
 // voiceprint. ingest/channelAttribution store them exactly like cloud segments (remote channel →
 // "r<speaker>" + voiceprint, owner mic → "me"), so the cross-window clustering and enrolled-person
 // matching in speakerId.ts work unchanged.
-import { pcm16ToWav } from "../capture/wav";
+import { toSpeechWav } from "../app/pairing/audioDecode";
 import type { Provider, TranscribeOpts, Transcription, AskScope, ExtractOpts } from "./provider";
 import { desktop } from "../desktop/bridge";
 
@@ -59,21 +59,9 @@ export class ComposedProvider implements Provider {
 
 /** The local engine reads WAV only. Mic-only recordings are Opus (webm/ogg) from MediaRecorder: decode
  *  them here (each window is a complete file) to 16 kHz mono WAV instead of rejecting them — a rejected
- *  window is lost audio, since Sutra never keeps it. */
+ *  window is lost audio, since Sutra never keeps it. Decoded offline (the same decoder phone audio
+ *  uses): a live AudioContext per window opened a new stream to the speakers every few seconds. */
 export async function toWav(audio: Blob): Promise<ArrayBuffer> {
   if (!audio.type || /wav/i.test(audio.type)) return audio.arrayBuffer();
-  const ctx = new AudioContext({ sampleRate: 16000 });
-  try {
-    const buf = await ctx.decodeAudioData(await audio.arrayBuffer());
-    const pcm = new Int16Array(buf.length);
-    for (let i = 0; i < buf.length; i++) {
-      let v = 0;
-      for (let c = 0; c < buf.numberOfChannels; c++) v += buf.getChannelData(c)[i];
-      v = Math.max(-1, Math.min(1, v / buf.numberOfChannels));
-      pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
-    }
-    return pcm16ToWav(pcm, buf.sampleRate, 1);
-  } finally {
-    void ctx.close();
-  }
+  return (await toSpeechWav(await audio.arrayBuffer())).arrayBuffer();
 }

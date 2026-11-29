@@ -13,7 +13,7 @@
 // Security: contextIsolation ON, nodeIntegration OFF, sandbox ON; the renderer only sees the frozen
 // preload bridge (electron/preload.ts).
 import { app, BrowserWindow, Menu, Tray, desktopCapturer, dialog, ipcMain, nativeImage, nativeTheme, screen, session, shell, systemPreferences } from "electron";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
@@ -55,6 +55,50 @@ if (!app.isPackaged) {
   app.commandLine.appendSwitch("remote-allow-origins", "*");
 }
 
+// ---- when something breaks ---------------------------------------------------------------------------
+// userData/logs/sutra.log: what failed and when (process exits, uncaught errors) — never meeting content.
+// It's what to look at, or send, when the app misbehaves; kept under ~1 MB.
+function logEvent(kind: string, detail: unknown): void {
+  const text = (typeof detail === "string" ? detail : JSON.stringify(detail)).slice(0, 4000);
+  try {
+    const dir = join(app.getPath("userData"), "logs");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "sutra.log");
+    try { if (statSync(file).size > 1_000_000) renameSync(file, join(dir, "sutra.1.log")); } catch { /* no log yet */ }
+    appendFileSync(file, `${new Date().toISOString()} ${kind} ${text}\n`, { mode: 0o600 });
+  } catch { /* logging must never be the thing that breaks */ }
+  console.error(`[sutra] ${kind}`, text);
+}
+// An error nobody caught must not stop the app mid-recording (Electron's default is a blocking error box).
+process.on("uncaughtException", (e) => logEvent("main:uncaught", String(e?.stack ?? e)));
+process.on("unhandledRejection", (e) => logEvent("main:unhandled-rejection", String((e as Error)?.stack ?? e)));
+app.on("child-process-gone", (_e, d) => logEvent("process-gone", { type: d.type, name: d.name, reason: d.reason, exitCode: d.exitCode }));
+
+/** A window's page died (out of memory, a renderer crash): bring it back instead of leaving it blank.
+ *  What a recording had already transcribed is saved, and the reloaded app writes its notes. */
+let pageReloads: number[] = [];
+app.on("render-process-gone", (_e, wc, d) => {
+  const isMain = wc === mainWin?.webContents;
+  logEvent("page-gone", { window: isMain ? "main" : wc === pillWin?.webContents ? "pill" : "other", reason: d.reason, exitCode: d.exitCode, recording: recorder.status });
+  if (quitting || d.reason === "clean-exit") return;
+  const wasRecording = isMain && (recorder.status === "recording" || recorder.status === "starting");
+  if (isMain) onRecorderState({ status: "idle" }); // its recorder went with it
+  const now = Date.now();
+  pageReloads = pageReloads.filter((t) => now - t < 60_000);
+  if (pageReloads.length >= 3) return; // crashing on load: don't loop
+  pageReloads.push(now);
+  setTimeout(() => {
+    if (wc.isDestroyed()) return;
+    wc.reload();
+    if (wasRecording && mainWin && !mainWin.isDestroyed()) {
+      void dialog.showMessageBox(mainWin, {
+        type: "warning", message: "Sutra's window stopped working and was reloaded",
+        detail: "The recording has stopped. Anything transcribed up to then is saved and gets its notes. Start recording again to carry on.",
+      });
+    }
+  }, 400);
+});
+
 // ---- preferences (main-process owned so detection works before any window loads) -------------------
 
 interface Prefs { detectMeetings: boolean; autoStop: boolean; enabledEngines: AgentId[] | null; captureScreen: boolean; theme: "light" | "dark" | null }
@@ -81,7 +125,6 @@ interface RecorderSnapshot {
   status: "idle" | "starting" | "recording" | "processing";
   startedAt?: number | null;
   app?: string | null;
-  level?: number;
   conversationId?: number | null;
   error?: string | null;
   askProject?: boolean;
@@ -188,6 +231,8 @@ function createMainWindow(): void {
     win.hide();
   });
   win.on("closed", () => { mainWin = null; });
+  win.on("unresponsive", () => logEvent("main-window", `unresponsive (recorder ${recorder.status})`));
+  win.webContents.on("did-finish-load", () => { detectionSent = ""; }); // a fresh page: tell it again
 
   // System-audio loopback for meeting capture: getDisplayMedia in the renderer is fulfilled with the
   // whole-system LOOPBACK audio and no picker. Electron requires a video source, which the renderer
@@ -360,11 +405,16 @@ function pillState(): { mode: PillMode; app?: string | null; service?: string; i
   return { ...base, mode: "hidden" };
 }
 
+/** What the main window was last told about the detected call (sent again only when it changes). */
+let detectionSent = "";
+
 function pushPill(): void {
   const st = pillState();
-  mainWin?.webContents.send("sutra:detection", { active: detection.active, visible: detection.visible && prefs.detectMeetings });
+  const det = { active: detection.active, visible: detection.visible && prefs.detectMeetings };
+  const key = JSON.stringify(det);
+  if (key !== detectionSent && mainWin && !mainWin.isDestroyed()) { detectionSent = key; mainWin.webContents.send("sutra:detection", det); }
   refreshTray();
-  if (!pillWin) return;
+  if (!pillWin || pillWin.isDestroyed()) return;
   pillWin.webContents.send("sutra:pill:state", st);
   const was = lastPillMode;
   lastPillMode = st.mode;
@@ -444,9 +494,15 @@ function trayImage(): Electron.NativeImage {
   return nativeImage.createEmpty();
 }
 
+/** The tray menu as last built: rebuilding it on every state push churned native menus all recording long. */
+let trayKey = "";
+
 function refreshTray(): void {
   if (!tray) return;
   const rec = recorder.status === "recording" || recorder.status === "starting";
+  const key = `${rec}|${detection.active?.app ?? ""}|${pillHidden && recorder.status !== "idle"}|${prefs.detectMeetings}|${prefs.autoStop}`;
+  if (key === trayKey) return;
+  trayKey = key;
   tray.setToolTip(rec ? "Sutra — recording" : detection.active ? `Sutra — ${detection.active.app} in call` : "Sutra");
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: "Open Sutra", click: () => showMain() },
@@ -504,6 +560,12 @@ function registerIpc(): void {
   ipcMain.handle("sutra:prefs:set", (_e, patch: Partial<Prefs>) => setPrefs(patch ?? {}));
   ipcMain.handle("sutra:detection:get", () => ({ active: detection.active, visible: detection.visible && prefs.detectMeetings }));
   ipcMain.on("sutra:recorder:state", (_e, snap: RecorderSnapshot) => onRecorderState(snap ?? { status: "idle" }));
+  // Errors the windows caught (a screen that failed to draw, a rejected promise) — for sutra.log.
+  ipcMain.on("sutra:log", (_e, kind: unknown, text: unknown) => logEvent(`page:${String(kind).slice(0, 40)}`, String(text)));
+  // The live level goes straight to the pill's meter — nothing else (tray, main window) hears about it.
+  ipcMain.on("sutra:recorder:level", (_e, v: unknown) => {
+    if (pillWin && !pillWin.isDestroyed() && pillWin.isVisible()) pillWin.webContents.send("sutra:pill:level", Math.max(0, Math.min(1, Number(v) || 0)));
+  });
   // Notch island: take clicks only while the pointer is over it.
   ipcMain.on("sutra:pill:hover", (_e, on: boolean) => {
     if (pillWin && pillNotch()) pillWin.setIgnoreMouseEvents(!on, { forward: true });

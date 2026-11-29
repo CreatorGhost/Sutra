@@ -4,10 +4,15 @@ import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Camera, Loader2, Mic, ShieldCheck, Square } from "lucide-react";
 import { speakerName } from "../local/speakers";
 import { clock } from "./format";
-import { useNow, useRecorder } from "./recorder";
+import { useNow, useRecorder, useRecorderLevel } from "./recorder";
 import { LiveOrb } from "./ui";
 import { useMac } from "../pairing/runtime";
 import { desktop } from "../desktop/bridge";
+
+/** The orb while recording. Its own component, so the level's ~8 updates a second redraw only this. */
+function RecordingOrb() {
+  return <LiveOrb state="rec" level={useRecorderLevel()}><Mic size={26} /></LiveOrb>;
+}
 
 /** The recording screen: big clock, live level, and the transcript as each ~90 s window lands. */
 export function LiveView() {
@@ -67,7 +72,7 @@ export function LiveView() {
           </>
         ) : recording || rec.status === "starting" ? (
           <>
-            <LiveOrb state="rec" level={rec.level}><Mic size={26} /></LiveOrb>
+            <RecordingOrb />
             <div className="live-status">
               <span className="live-dot" />{rec.status === "starting" ? "Starting…" : `Recording${rec.app ? ` · ${rec.app}` : ""}`}
             </div>

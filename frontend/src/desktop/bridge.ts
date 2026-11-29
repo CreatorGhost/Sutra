@@ -25,7 +25,6 @@ export interface RecorderSnapshot {
   status: "idle" | "starting" | "recording" | "processing";
   startedAt?: number | null;
   app?: string | null;
-  level?: number;
   conversationId?: number | null;
   error?: string | null;
   /** Waiting for "which project was this meeting for?" — the app window comes forward to ask. */
@@ -63,11 +62,13 @@ export interface DesktopBridge {
   isDesktop: true;
   platform: string;
   detection: { get(): Promise<DetectionState>; onChange(cb: (s: DetectionState) => void): Unsub };
-  recorder: { publish(s: RecorderSnapshot): void };
-  pill: { onState(cb: (s: PillState) => void): Unsub; action(type: "record" | "stop" | "dismiss" | "open" | "hide"): void; resize(width: number): void; hover(on: boolean): void };
+  recorder: { publish(s: RecorderSnapshot): void; /** The live input level, ~8×/s while recording. */ level?(v: number): void };
+  pill: { onState(cb: (s: PillState) => void): Unsub; onLevel?(cb: (v: number) => void): Unsub; action(type: "record" | "stop" | "dismiss" | "open" | "hide"): void; resize(width: number): void; hover(on: boolean): void };
   prefs: { get(): Promise<DesktopPrefs>; set(patch: Partial<DesktopPrefs>): Promise<DesktopPrefs> };
   permissions: { get(): Promise<{ microphone: string; screen: string }>; request(kind: "microphone" | "screen"): Promise<boolean> };
   onNavigate(cb: (path: string) => void): Unsub;
+  /** Write an error to the app's log file (userData/logs/sutra.log). */
+  log?(kind: string, text: string): void;
   icon(appName: string): Promise<string | null>;
   /** Screens for meeting screenshots, and the one the current recording captures. */
   capture: {
