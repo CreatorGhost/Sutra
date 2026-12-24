@@ -19,6 +19,8 @@ from ..config import settings
 log = logging.getLogger("sutra.voiceprint")
 _SR = 16000
 _MIN_SECONDS = 0.6  # below this a speaker's pooled audio is too short to embed reliably
+_DECODE_TIMEOUT_S = 120  # ffmpeg must never hang a request
+_BATCH = 8               # turns per ECAPA forward pass (sorted by length → little padding waste)
 _classifier = None
 _load_lock = asyncio.Lock()
 
@@ -40,7 +42,7 @@ def _decode_to_pcm(audio: bytes) -> np.ndarray:
         proc = subprocess.run(
             ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", tmp.name,
              "-ac", "1", "-ar", str(_SR), "-f", "f32le", "pipe:1"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=_DECODE_TIMEOUT_S,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg decode failed: {proc.stderr.decode('utf-8', 'ignore')[:300]}")
@@ -62,7 +64,7 @@ async def _get_classifier():
 
                     return EncoderClassifier.from_hparams(
                         source=settings.voiceprint_model,
-                        savedir="/models/sb/ecapa",
+                        savedir=settings.voiceprint_savedir,
                         run_opts={"device": "cpu"},
                     )
 
@@ -80,6 +82,24 @@ def _embed_sync(classifier, wav: np.ndarray) -> np.ndarray:
     v = emb.squeeze().cpu().numpy().astype("float32")
     n = np.linalg.norm(v)
     return v / n if n else v
+
+
+def _embed_batch_sync(classifier, wavs: list[np.ndarray]) -> list[np.ndarray]:
+    """One padded forward pass for several turns; ``wav_lens`` (relative lengths) makes ECAPA's
+    attentive statistics pooling ignore the padding."""
+    import torch
+
+    n = max(len(w) for w in wavs)
+    batch = np.zeros((len(wavs), n), dtype="float32")
+    for i, w in enumerate(wavs):
+        batch[i, : len(w)] = w
+    lens = torch.tensor([len(w) / n for w in wavs], dtype=torch.float32)
+    with torch.no_grad():
+        emb = classifier.encode_batch(torch.from_numpy(batch), wav_lens=lens)  # [B,1,192]
+    out = emb.reshape(len(wavs), -1).cpu().numpy().astype("float32")
+    norms = np.linalg.norm(out, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return list(out / norms)
 
 
 async def embed_waveform(wav: np.ndarray) -> np.ndarray | None:
@@ -117,6 +137,50 @@ async def embed_segments(audio: bytes, segments: list[dict]) -> dict[str, np.nda
     return out
 
 
+async def prepare_turn_embedding(audio: bytes) -> np.ndarray:
+    """Decode the clip to PCM and warm the ECAPA model CONCURRENTLY. Neither depends on the
+    transcript, so /transcribe starts this alongside the STT call and only the (fast) per-turn
+    embedding waits for the segments. Raises on decode/model failure (callers treat as best-effort)."""
+    pcm, _ = await asyncio.gather(asyncio.to_thread(_decode_to_pcm, audio), _get_classifier())
+    return pcm
+
+
+async def embed_turns(pcm: np.ndarray, segments: list[dict]) -> list[list[float] | None]:
+    """Per-turn embeddings from already-decoded PCM, aligned 1:1 with ``segments`` (None where the
+    slice is under _MIN_SECONDS). Turns are batched (sorted by length) instead of one forward pass
+    each; a failing batch falls back to one-by-one so a single bad turn can't drop the rest."""
+    out: list[list[float] | None] = [None] * len(segments)
+    todo: list[tuple[int, np.ndarray]] = []
+    for i, s in enumerate(segments):
+        try:
+            a, b = int(float(s.get("start", 0) or 0) * _SR), int(float(s.get("end", 0) or 0) * _SR)
+        except (TypeError, ValueError):
+            continue
+        a, b = max(0, a), min(len(pcm), b)
+        if b - a >= int(_MIN_SECONDS * _SR):
+            todo.append((i, pcm[a:b]))
+    if not todo:
+        return out
+    classifier = await _get_classifier()
+    todo.sort(key=lambda t: len(t[1]))
+    for k in range(0, len(todo), _BATCH):
+        group = todo[k:k + _BATCH]
+        try:
+            vecs = await asyncio.to_thread(_embed_batch_sync, classifier, [w for _, w in group])
+        except Exception as e:
+            log.warning("batched voiceprint embed failed (%s) — falling back to per-turn", e)
+            vecs = []
+            for _, w in group:
+                try:
+                    vecs.append(await asyncio.to_thread(_embed_sync, classifier, w))
+                except Exception as ex:
+                    log.warning("per-turn voiceprint embed failed: %s", ex)
+                    vecs.append(None)
+        for (i, _), v in zip(group, vecs):
+            out[i] = [float(x) for x in v.tolist()] if v is not None else None
+    return out
+
+
 async def embed_segments_per_turn(audio: bytes, segments: list[dict]) -> list[list[float] | None]:
     """One ECAPA embedding PER TURN, aligned 1:1 to `segments` order (None where the slice is shorter
     than _MIN_SECONDS and can't be embedded reliably). Per-turn (not pooled-per-label) is what lets the
@@ -125,24 +189,11 @@ async def embed_segments_per_turn(audio: bytes, segments: list[dict]) -> list[li
     if not segments:
         return []
     try:
-        pcm = await asyncio.to_thread(_decode_to_pcm, audio)
+        pcm = await prepare_turn_embedding(audio)
     except Exception as e:  # best-effort; identity falls back to cloud labels / manual
         log.warning("voiceprint decode skipped: %s", e)
         return [None] * len(segments)
-    out: list[list[float] | None] = []
-    for s in segments:
-        a, b = int(s.get("start", 0) * _SR), int(s.get("end", 0) * _SR)
-        a, b = max(0, a), min(len(pcm), b)
-        emb = None
-        if b - a >= int(_MIN_SECONDS * _SR):
-            try:
-                v = await embed_waveform(pcm[a:b])
-                if v is not None:
-                    emb = [float(x) for x in v.tolist()]
-            except Exception as ex:
-                log.warning("per-turn voiceprint embed failed: %s", ex)
-        out.append(emb)
-    return out
+    return await embed_turns(pcm, segments)
 
 
 async def embed_enrollment(audio: bytes) -> np.ndarray | None:

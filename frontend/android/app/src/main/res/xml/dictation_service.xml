@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only focus and window changes: enough to know a text field and the keyboard are open. No key
+     events, no gestures, no text-changed events. -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeViewFocused|typeWindowStateChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagInputMethodEditor"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="100"
+    android:summary="@string/dictation_summary"
+    android:description="@string/dictation_description"
+    android:settingsActivity="app.sutra.memory.MainActivity" />

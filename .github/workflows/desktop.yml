@@ -1,0 +1,154 @@
+# Desktop app checks on the three platforms Sutra ships to. Typecheck, unit tests and both bundles
+# (web + Electron) must pass on macOS, Windows and Linux, and the app is packaged with electron-builder and
+# started once from the package on each (Windows also installs and uninstalls the NSIS installer
+# silently, and keeps the installer as a build artifact); the MCP server and the phone relay have their
+# own tests.
+name: desktop
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  frontend:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx vitest run
+      - run: npx vite build
+      - run: npx electron-vite build
+
+      # ---- package the app and start it (as build:desktop does, unsigned) ----------------------------
+      # Typecheck and tests can't see a packaging mistake (a native module left inside app.asar, a
+      # dependency missing from it, the wrong platform's files): build the real package, check its
+      # contents, and start it once in its smoke mode (electron/smoke.ts — no window, no network: it opens
+      # an encrypted database and loads the speech engine in a speech process, then exits 0/1).
+      - name: Build the bundled MCP server
+        working-directory: mcp-server
+        run: |
+          npm ci
+          npm run build
+      - name: Build the relay worker
+        run: node scripts/build-relay-worker.mjs
+
+      - name: Package (Windows installer, x64)
+        if: runner.os == 'Windows'
+        run: npx electron-builder --win nsis --x64 --config electron-builder.json --publish never
+      - name: Check the Windows package
+        if: runner.os == 'Windows'
+        run: node scripts/check-package.mjs release/win-unpacked/resources win32 x64
+      - name: Smoke-test the packaged app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "smoke-unpacked.json"
+          $exe = Resolve-Path "release\win-unpacked\Sutra.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke", "--smoke-out=$out" -Wait -PassThru
+          if (Test-Path $out) { Get-Content $out } else { Write-Host "no smoke result written" }
+          if ($p.ExitCode -ne 0) { throw "smoke check failed (exit code $($p.ExitCode))" }
+      - name: Install silently, smoke-test the installed app, uninstall silently (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $setup = Get-ChildItem release -Filter "Sutra-Setup-*-x64.exe" | Select-Object -First 1
+          if (-not $setup) { throw "no installer in release/" }
+          $i = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($i.ExitCode -ne 0) { throw "installer exit code $($i.ExitCode)" }
+          # Per-user one-click install: %LOCALAPPDATA%\Programs\<package name>\Sutra.exe
+          $exe = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Programs") -Filter "Sutra.exe" -Recurse -Depth 1 | Select-Object -First 1
+          if (-not $exe) { throw "Sutra.exe wasn't installed under $env:LOCALAPPDATA\Programs" }
+          Write-Host "installed: $($exe.FullName)"
+          $out = Join-Path $env:RUNNER_TEMP "smoke-installed.json"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--smoke", "--smoke-out=$out" -Wait -PassThru
+          if (Test-Path $out) { Get-Content $out }
+          if ($p.ExitCode -ne 0) { throw "installed app smoke check failed (exit code $($p.ExitCode))" }
+          $un = Get-ChildItem $exe.DirectoryName -Filter "Uninstall *.exe" | Select-Object -First 1
+          if (-not $un) { throw "no uninstaller next to $($exe.FullName)" }
+          Start-Process -FilePath $un.FullName -ArgumentList "/S" -Wait
+          # NSIS uninstallers re-launch themselves from %TEMP%: wait for the files to go.
+          for ($n = 0; $n -lt 60 -and (Test-Path $exe.FullName); $n++) { Start-Sleep -Seconds 1 }
+          if (Test-Path $exe.FullName) { throw "the uninstaller left $($exe.FullName)" }
+          Write-Host "uninstalled"
+      - name: Upload the Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sutra-windows-x64
+          path: |
+            frontend/release/*.exe
+            frontend/release/*.blockmap
+            frontend/release/latest.yml
+          if-no-files-found: error
+
+      - name: Package (macOS app folder)
+        if: runner.os == 'macOS'
+        run: npx electron-builder --mac --dir --config electron-builder.json --publish never
+      - name: Check and smoke-test the macOS package
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: |
+          app=$(ls -d release/mac*/Sutra.app | head -1)
+          node scripts/check-package.mjs "$app/Contents/Resources" darwin "$(node -p process.arch)"
+          "$app/Contents/MacOS/Sutra" --smoke
+
+      - name: Package (Linux app folder)
+        if: runner.os == 'Linux'
+        run: npx electron-builder --linux dir --config electron-builder.json --publish never
+      - name: Check and smoke-test the Linux package
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          node scripts/check-package.mjs release/linux-unpacked/resources linux x64
+          # electron-builder names the Linux executable after the package name.
+          bin="release/linux-unpacked/$(node -p "require('./package.json').name")"
+          # No display or setuid sandbox on the runner: a virtual X server, and Chromium's sandbox off.
+          xvfb-run -a "$bin" --smoke --no-sandbox
+
+  mcp-server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp-server/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  relay:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/sutra-relay
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: infra/sutra-relay/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test

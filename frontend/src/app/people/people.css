@@ -1,0 +1,12 @@
+/* People list + person page. */
+.person-row .kavatar { margin-right: 2px; }
+.person-head { display: flex; align-items: flex-start; gap: 16px; }
+.person-head .kavatar { margin-top: 2px; }
+.person-head .page-header { flex: 1; min-width: 0; }
+.people-unnamed { margin-top: 28px; }
+@media (max-width: 640px) {
+  .person-head { flex-direction: column; gap: 10px; }
+  .person-head .ph-row { flex-wrap: wrap; }
+  .person-head .ph-actions { width: 100%; }
+  .person-head .ph-actions .btn.primary { flex: 1; justify-content: center; }
+}

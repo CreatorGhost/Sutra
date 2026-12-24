@@ -4,4 +4,7 @@
     <string name="title_activity_main">Sutra</string>
     <string name="package_name">app.sutra.memory</string>
     <string name="custom_url_scheme">app.sutra.memory</string>
+    <string name="dictation_label">Sutra voice typing</string>
+    <string name="dictation_summary">Speak instead of typing, in any app</string>
+    <string name="dictation_description">Shows a microphone bubble when you open a text field with the keyboard. Tap it, speak, and Sutra types your words into that field.\n\nSutra uses this access only to see that a text field is open and to put your words in it. It never stores or sends what is on your screen, and the bubble stays hidden in password and number fields. What you say while recording is sent to Deepgram to be turned into text.</string>
 </resources>

@@ -2,7 +2,9 @@ import { CapacitorSQLite, SQLiteConnection, SQLiteDBConnection } from "@capacito
 import { Capacitor } from "@capacitor/core";
 import { MIGRATIONS, SCHEMA_VERSION, ensureSchema } from "./schema";
 import { createElectronStorageProvider } from "../storage/electronStorage";
-import type { StorageProvider } from "../storage/StorageProvider";
+import type { BatchStatement, StorageProvider } from "../storage/StorageProvider";
+
+export type { BatchStatement };
 
 export const DB_NAME = "sutra";
 
@@ -145,6 +147,20 @@ export async function exec(sql: string): Promise<void> {
   if (d) return d.exec(sql);
   const c = await openDb();
   await c.execute(sql);
+}
+
+/** Run writes atomically, in order: all land or none do (one transaction). Desktop: one IPC round trip
+ *  and one commit in the main process. Phone + web: the plugin's executeSet in a native transaction
+ *  (jeep-sqlite on web), so another caller's statements can't interleave with these. Callers persist(). */
+export async function batch(statements: BatchStatement[]): Promise<{ changes: number }> {
+  const list = statements.filter((s) => s && s.sql);
+  if (!list.length) return { changes: 0 };
+  const d = desktop();
+  if (d) return d.batch(list);
+  const c = await openDb();
+  const set = list.map((s) => ({ statement: s.sql, values: (s.params ?? []).map((p) => (p === undefined ? null : p)) }));
+  const r = await c.executeSet(set, true);
+  return { changes: r.changes?.changes ?? 0 };
 }
 
 /** Persist the web store after writes (no-op on native and on the desktop adapter — both durable). */

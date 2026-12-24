@@ -1,0 +1,21 @@
+/* Phone send queue (SendQueue.tsx). */
+.queue-btn {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--text-3); font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.queue-btn:hover { color: var(--text); background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
+.queue-btn.failed { color: var(--text-2); }
+.queue-btn.failed svg { color: var(--rec); }
+@media (pointer: coarse) { .queue-btn { height: 36px; } }
+.queue-sub { margin: 0 0 12px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+.queue-empty { margin: 12px 0; font-size: 13.5px; color: var(--text-3); }
+.queue-rows { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.queue-row { display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.queue-row .grow { flex: 1; min-width: 0; }
+.queue-row .t { display: block; font-size: 14px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.queue-row .d { display: block; font-size: 12.5px; color: var(--text-3); }
+.queue-ic { width: 22px; display: grid; place-items: center; color: var(--text-3); flex: 0 0 auto; }
+.queue-ic .live-dot { margin: 0; }
+.queue-row.failed .queue-ic { color: var(--rec); }
+.queue-row.sent .queue-ic { color: var(--ok); }
+.queue-row.failed .d { color: var(--text-2); }

@@ -8,6 +8,9 @@ import {
   createCaptureProvider,
   ElectronCapture,
   BrowserCapture,
+  SYSTEM_AUDIO_DENIED_MESSAGE,
+  CALL_AUDIO_LOST_MESSAGE,
+  STREAM_ENDED_MESSAGE,
 } from "../CaptureProvider";
 import { NO_AUDIO_TRACK_MESSAGE } from "../stereoCore";
 
@@ -196,6 +199,13 @@ describe("ElectronCapture lifecycle (mocked Web Audio)", () => {
     await cap.stop();
   });
 
+  it("screen & system audio refused: a clear message (the recorder falls back to the mic), mic released", async () => {
+    const { getDisplayMedia, micTracks } = installAudioMocks({ displayHasAudio: true });
+    getDisplayMedia.mockRejectedValueOnce(Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }));
+    await expect(new ElectronCapture().start({})).rejects.toThrow(SYSTEM_AUDIO_DENIED_MESSAGE);
+    for (const t of micTracks) expect(t.stop).toHaveBeenCalled();
+  });
+
   it("no-audio-track guard also applies to the desktop path", async () => {
     installAudioMocks({ displayHasAudio: false });
     const cap = new ElectronCapture();
@@ -203,5 +213,122 @@ describe("ElectronCapture lifecycle (mocked Web Audio)", () => {
     await cap.start({ onError });
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError.mock.calls[0][0].message).toBe(NO_AUDIO_TRACK_MESSAGE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Device resilience: a recording survives a lost/unplugged device (mocked, no real hardware)
+// ---------------------------------------------------------------------------
+
+/** A track whose `ended` listeners can be fired, like a real device being unplugged. */
+function liveTrack(kind: "audio" | "video", label = "") {
+  const ended: (() => void)[] = [];
+  const t = {
+    kind, label, readyState: "live",
+    stop: vi.fn(() => { t.readyState = "ended"; }),
+    addEventListener: vi.fn((ev: string, h: () => void) => { if (ev === "ended") ended.push(h); }),
+    getSettings: () => ({ deviceId: "default" }),
+    unplug: () => { t.readyState = "ended"; for (const h of ended.splice(0)) h(); },
+  };
+  return t;
+}
+const streamOf = (...tracks: ReturnType<typeof liveTrack>[]) => ({
+  getTracks: () => tracks,
+  getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+  getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+});
+
+describe("StereoCaptureCore — device resilience (mocked)", () => {
+  let saved: Record<string, unknown>;
+  beforeEach(() => {
+    saved = { navigator: (globalThis as any).navigator, AudioContext: (globalThis as any).AudioContext, AudioWorkletNode: (globalThis as any).AudioWorkletNode };
+    class Ctx {
+      state = "running";
+      onstatechange: unknown = null;
+      audioWorklet = { addModule: vi.fn(async () => {}) };
+      createChannelMerger = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => { this.state = "closed"; });
+    }
+    class Node { port = { onmessage: null, close: vi.fn() }; connect = vi.fn(); disconnect = vi.fn(); }
+    setGlobal("AudioContext", Ctx);
+    setGlobal("AudioWorkletNode", Node);
+  });
+  afterEach(() => {
+    for (const [k, v] of Object.entries(saved)) setGlobal(k, v);
+    vi.useRealTimers();
+  });
+
+  function devices(mics: ReturnType<typeof liveTrack>[][], display: () => any) {
+    let n = 0;
+    const getUserMedia = vi.fn(async (c: any) => {
+      if (c?.audio?.deviceId && mics[n]?.length === 0) { n++; throw Object.assign(new Error(""), { name: "OverconstrainedError" }); }
+      const next = mics[n++];
+      if (!next) throw Object.assign(new Error(""), { name: "NotFoundError" });
+      return streamOf(...next);
+    });
+    const getDisplayMedia = vi.fn(async () => display());
+    setGlobal("navigator", { mediaDevices: { getUserMedia, getDisplayMedia, addEventListener: vi.fn(), removeEventListener: vi.fn() } });
+    return { getUserMedia, getDisplayMedia };
+  }
+
+  it("a saved mic that isn't connected falls back to the default one and says which", async () => {
+    const def = liveTrack("audio", "MacBook Pro Microphone");
+    devices([[], [def]], () => streamOf(liveTrack("audio"), liveTrack("video")));
+    const onNotice = vi.fn(), onError = vi.fn();
+    const cap = new ElectronCapture();
+    await cap.start({ micDeviceId: "gone-usb-mic", onNotice, onError });
+    expect(onError).not.toHaveBeenCalled();
+    expect(onNotice.mock.calls[0][0]).toMatch(/MacBook Pro Microphone/);
+    await cap.stop();
+  });
+
+  it("a mic that disconnects mid-recording is replaced and recording continues", async () => {
+    const first = liveTrack("audio", "AirPods"), second = liveTrack("audio", "MacBook Pro Microphone");
+    const { getUserMedia } = devices([[first], [second]], () => streamOf(liveTrack("audio"), liveTrack("video")));
+    const onNotice = vi.fn(), onError = vi.fn();
+    const cap = new ElectronCapture();
+    await cap.start({ onNotice, onError });
+    first.unplug();
+    await vi.waitFor(() => expect(onNotice).toHaveBeenCalled());
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(onNotice.mock.calls[0][0]).toMatch(/switched to .*MacBook Pro Microphone/);
+    expect(onError).not.toHaveBeenCalled(); // the recording did NOT stop
+    await cap.stop();
+  });
+
+  it("losing the call audio keeps a mic-only recording (one re-acquire is tried)", async () => {
+    const call = liveTrack("audio");
+    let displays = 0;
+    const { getDisplayMedia } = devices([[liveTrack("audio", "Mic")]], () => {
+      displays++;
+      if (displays > 1) throw Object.assign(new Error(""), { name: "NotAllowedError" });
+      return streamOf(call, liveTrack("video"));
+    });
+    const onNotice = vi.fn(), onError = vi.fn();
+    const cap = new BrowserCapture();
+    await cap.start({ onNotice, onError });
+    call.unplug();
+    await vi.waitFor(() => expect(getDisplayMedia).toHaveBeenCalledTimes(2));
+    expect(onNotice.mock.calls.map((c) => c[0])).toContain(CALL_AUDIO_LOST_MESSAGE);
+    expect(onError).not.toHaveBeenCalled();
+    await cap.stop();
+  });
+
+  it("only when nothing at all can be heard does capture end (STREAM_ENDED → the controller saves)", async () => {
+    vi.useFakeTimers();
+    const mic = liveTrack("audio", "Mic"), call = liveTrack("audio");
+    devices([[mic]], () => { throw Object.assign(new Error(""), { name: "NotAllowedError" }); });
+    (globalThis as any).navigator.mediaDevices.getDisplayMedia = vi.fn().mockResolvedValueOnce(streamOf(call, liveTrack("video"))).mockRejectedValue(new Error("no"));
+    const onError = vi.fn();
+    const cap = new ElectronCapture();
+    await cap.start({ onError });
+    call.unplug();
+    mic.unplug();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toBe(STREAM_ENDED_MESSAGE);
+    await cap.stop();
   });
 });

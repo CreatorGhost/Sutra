@@ -10,6 +10,8 @@
 //   3. process       — a process that only exists during a call (Zoom's CptHost).
 //   4. window title  — "Zoom Meeting", "Meet - abc-defg-hij", "… | Microsoft Teams" call windows.
 // macOS exposes no mic-consumer API without native code, so there 2–4 carry the detection.
+// Windows has no browser tabs to read: a browser holding the mic counts only alongside a meeting window
+// title (Observation.browserNeedsService), which also names the service.
 
 export interface MicConsumer { name?: string; path?: string }
 export interface BrowserTab { browser: string; url: string }
@@ -21,6 +23,10 @@ export interface Observation {
   windows?: WindowInfo[];
   /** Executable names or full paths of running processes. */
   processes?: string[];
+  /** A browser holding the mic is a call only when a meeting tab or window title names the service (and
+   *  then it's reported under that service). Set on Windows, where browsers also hold the mic for voice
+   *  typing, voice notes and the like, and no tabs can be read. */
+  browserNeedsService?: boolean;
 }
 
 export interface Detection {
@@ -37,7 +43,7 @@ export interface Detection {
 
 // ---- app naming -----------------------------------------------------------------------------------
 
-const BROWSERS = new Set(["Google Chrome", "Microsoft Edge", "Firefox", "Safari", "Arc", "Brave Browser", "Chromium", "Opera", "Vivaldi"]);
+const BROWSERS = new Set(["Google Chrome", "Microsoft Edge", "Firefox", "Safari", "Arc", "Brave Browser", "Chromium", "Opera", "Vivaldi", "Comet", "Helium", "Dia", "Zen", "Orion", "ego lite"]);
 
 /** Executable / bundle / package ids → the product name people recognise. Keys are lowercase. */
 const KNOWN_APPS: Record<string, string> = {
@@ -46,6 +52,7 @@ const KNOWN_APPS: Record<string, string> = {
   "firefox": "Firefox", "firefox.exe": "Firefox", "safari": "Safari", "arc": "Arc", "arc.exe": "Arc",
   "brave": "Brave Browser", "brave.exe": "Brave Browser", "brave browser": "Brave Browser",
   "chromium": "Chromium", "chromium-browser": "Chromium", "opera": "Opera", "opera.exe": "Opera", "vivaldi": "Vivaldi", "vivaldi.exe": "Vivaldi",
+  "comet": "Comet", "comet.exe": "Comet", "helium": "Helium", "helium.exe": "Helium", "dia": "Dia", "zen": "Zen", "zen.exe": "Zen", "orion": "Orion", "ego lite": "ego lite",
   "zoom": "Zoom", "zoom.us": "Zoom", "zoom.exe": "Zoom", "cpthost": "Zoom", "cpthost.exe": "Zoom",
   "teams": "Microsoft Teams", "teams.exe": "Microsoft Teams", "ms-teams": "Microsoft Teams", "ms-teams.exe": "Microsoft Teams",
   "microsoft teams": "Microsoft Teams", "microsoft teams (work or school)": "Microsoft Teams", "msteams": "Microsoft Teams",
@@ -62,6 +69,8 @@ const BUNDLE_IDS: [string, string][] = [
   ["com.google.Chrome", "Google Chrome"], ["com.microsoft.edgemac", "Microsoft Edge"], ["org.mozilla.firefox", "Firefox"],
   ["com.apple.Safari", "Safari"], ["com.apple.WebKit", "Safari"], ["company.thebrowser.Browser", "Arc"], ["com.brave.Browser", "Brave Browser"],
   ["org.chromium.Chromium", "Chromium"], ["com.vivaldi.Vivaldi", "Vivaldi"], ["com.operasoftware.Opera", "Opera"],
+  ["ai.perplexity.comet", "Comet"], ["net.imput.helium", "Helium"], ["company.thebrowser.dia", "Dia"], ["app.zen-browser.zen", "Zen"],
+  ["com.kagi.kagimacOS", "Orion"], ["com.citrolabs.ego.lite", "ego lite"],
   ["us.zoom.xos", "Zoom"], ["com.microsoft.teams", "Microsoft Teams"], ["com.tinyspeck.slackmacgap", "Slack"], ["com.hnc.Discord", "Discord"],
   ["net.whatsapp.WhatsApp", "WhatsApp"], ["desktop.WhatsApp", "WhatsApp"], ["com.apple.FaceTime", "FaceTime"], ["com.apple.avconferenced", "FaceTime"],
   ["com.cisco.webexmeetingsapp", "Webex"], ["Cisco-Systems.Spark", "Webex"], ["com.skype.skype", "Skype"],
@@ -149,6 +158,36 @@ const PROCESS_RULES: [RegExp, string, string][] = [
   [/(^|[\\/])CptHost(\.exe)?$/i, "Zoom", "Zoom"],
 ];
 
+/** The browser a window belongs to, from the title Windows/Linux browsers give their windows ("Meet -
+ *  abc-defg-hij - Google Chrome", "… - Profile 1 - Microsoft​ Edge", "… — Mozilla Firefox"); null when
+ *  the title doesn't say (macOS titles never do). */
+export function browserFromWindowTitle(title: string): string | null {
+  const t = String(title ?? "").replace(/\u200b/g, "").trim();
+  const m = t.match(/\s[-–—]\s(Google Chrome|Microsoft Edge|Mozilla Firefox|Firefox(?: Developer Edition| Nightly)?|Brave|Opera|Vivaldi|Chromium|Arc|Zen Browser)(?:\s+(?:Private Browsing|\([^)]*\)))?$/i);
+  if (!m) return null;
+  const n = m[1].toLowerCase();
+  if (n === "google chrome") return "Google Chrome";
+  if (n === "microsoft edge") return "Microsoft Edge";
+  if (n.includes("firefox")) return "Firefox";
+  if (n === "brave") return "Brave Browser";
+  if (n === "zen browser") return "Zen";
+  return m[1][0].toUpperCase() + m[1].slice(1).toLowerCase(); // Opera, Vivaldi, Chromium, Arc
+}
+
+/** The meeting service a window's title shows, preferring `browser`'s own windows (any window whose
+ *  owner isn't known comes second; another browser's windows never count). */
+function titleService(windows: WindowInfo[], browser: string): string | null {
+  const owned = (w: WindowInfo) => (w.app ? appName(w.app) : browserFromWindowTitle(w.title));
+  for (const pass of [(o: string | null) => o === browser, (o: string | null) => o == null]) {
+    for (const w of windows) {
+      if (!pass(owned(w))) continue;
+      const hit = TITLE_RULES.find(([re]) => re.test(w.title));
+      if (hit) return hit[1];
+    }
+  }
+  return null;
+}
+
 export function serviceForUrl(url: string): string | null {
   for (const [re, svc] of URL_RULES) if (re.test(url)) return svc;
   return null;
@@ -168,7 +207,12 @@ export function detectMeeting(obs: Observation): Detection | null {
     // Path first (…/Google Chrome.app/… → the outer app), then a macOS bundle id, then the name.
     const app = (c.path ? appName(c.path) : "") || appFromBundleId(c.name) || appName(c.name ?? raw);
     if (IGNORED.test(app) || !CALL_CAPABLE.has(app)) continue;
-    const svc = isBrowser(app) ? (tabHit && tabHit.t.browser === app ? tabHit.svc! : undefined) : app;
+    let svc = isBrowser(app) ? (tabHit && tabHit.t.browser === app ? tabHit.svc! : undefined) : app;
+    if (!svc && obs.browserNeedsService) {
+      // Windows: a browser on the mic is a call only with a meeting window open (voice typing isn't).
+      svc = titleService(obs.windows ?? [], app) ?? undefined;
+      if (!svc) continue;
+    }
     return { app, service: svc, appPath: c.path, source: "mic", key: key(app, svc) };
   }
 
@@ -186,14 +230,41 @@ export function detectMeeting(obs: Observation): Detection | null {
   for (const w of obs.windows ?? []) {
     for (const [re, svc, fixedApp] of TITLE_RULES) {
       if (!re.test(w.title)) continue;
-      const app = fixedApp ?? (w.app ? appName(w.app) : "Browser");
+      // The browser showing it when the title says so (Zoom's or Teams' web client too); else the app the
+      // title implies; else "Browser" (sameCall matches it to the call seen through another signal).
+      const owner = w.app ? appName(w.app) : browserFromWindowTitle(w.title);
+      const app = owner && isBrowser(owner) ? owner : fixedApp ?? owner ?? "Browser";
       return { app, service: svc, source: "window", key: key(app, svc) };
     }
   }
   return null;
 }
 
+// ---- which window is the call ---------------------------------------------------------------------
+
+export interface ScreenWindow { app: string; title: string; x: number; y: number; width: number; height: number }
+
+/** The window showing the call, front-most first: a meeting title, else the detected app's window (a
+ *  browser's audible tab 🔊 first), else any audible window. Null → caller keeps its default screen. PURE. */
+export function meetingWindow(windows: ScreenWindow[], d: Pick<Detection, "app"> | null): ScreenWindow | null {
+  const ws = windows.filter((w) => w.width >= 200 && w.height >= 150 && !IGNORED.test(w.app));
+  const audible = (w: ScreenWindow) => w.title.includes("🔊");
+  const titled = ws.find((w) => TITLE_RULES.some(([re]) => re.test(w.title)));
+  if (titled) return titled;
+  const mine = d ? ws.filter((w) => appName(w.app) === d.app) : [];
+  return mine.find(audible) ?? mine.find((w) => w.title) ?? mine[0] ?? ws.find(audible) ?? null;
+}
+
 // ---- debounce / dismissal state machine -----------------------------------------------------------
+
+/** One call seen through different signals on different ticks: the mic/tab say "Google Chrome|Google Meet",
+ *  a window title says "Browser|Google Meet", and the mic alone (tab not matched yet) "Google Chrome|".
+ *  Treating those as different calls ended the first one mid-meeting — and auto-stopped its recording. */
+export function sameCall(a: Pick<Detection, "app" | "service" | "key">, b: Pick<Detection, "app" | "service" | "key">): boolean {
+  if (a.key === b.key) return true;
+  if (a.service && b.service) return a.service === b.service;
+  return a.app === b.app || a.app === "Browser" || b.app === "Browser";
+}
 
 export interface TrackerUpdate {
   /** The call currently considered active (after debouncing), or null. */
@@ -224,10 +295,16 @@ export class DetectionTracker {
     let ended: Detection | undefined;
     if (det) {
       this.misses = 0;
-      if (this.active && this.active.key === det.key) {
-        this.active = det; // refresh details (e.g. appPath) without a state change
+      if (this.active && sameCall(this.active, det)) {
+        // The same call (maybe through another signal): refresh its details without a state change, keeping
+        // its identity — the key auto-stop and dismissal match on — and the best name/service seen so far.
+        const a = this.active;
+        this.active = { ...det, key: a.key, app: det.app === "Browser" ? a.app : det.app, service: det.service ?? a.service, appPath: det.appPath ?? a.appPath };
+        // Reported when the evidence changes (mic → window title): auto-stop treats "only the title is
+        // left" as the call being over once the mic has been seen (see AutoStop).
+        if (det.source !== a.source) changed = true;
       } else {
-        if (this.pending?.key === det.key) this.hits++;
+        if (this.pending && sameCall(this.pending, det)) this.hits++;
         else { this.pending = det; this.hits = 1; }
         if (this.hits >= this.raiseAfter) {
           if (this.active) ended = this.active;
@@ -262,6 +339,55 @@ export class DetectionTracker {
 
   get current(): Detection | null {
     return this.active;
+  }
+}
+
+/**
+ * "Stop when the call ends", forgiving. A call can vanish for a moment — a Meet seen only through its
+ * window title disappears while you look at another Chrome tab — so the recording stops only after the
+ * call it was started for has stayed gone for `graceMs`, and never if it comes back first.
+ */
+export class AutoStop {
+  private call: Detection | null = null;
+  private timer: unknown = null;
+  /** The call was seen holding the mic: from then on, losing the mic means it's over, whatever the window
+   *  title says (Meet's tab keeps "Meet – …" after you leave). */
+  private micSeen = false;
+
+  constructor(
+    private readonly stop: () => void,
+    private readonly graceMs = 45_000,
+    /** Only the window title left after the call held the mic: likely left — or muted in an app that
+     *  releases the mic while muted, so wait longer before calling it over. */
+    private readonly titleOnlyGraceMs = 120_000,
+    private readonly timers: { set: (fn: () => void, ms: number) => unknown; clear: (t: unknown) => void } =
+      { set: (fn, ms) => setTimeout(fn, ms), clear: (t) => clearTimeout(t as ReturnType<typeof setTimeout>) },
+  ) {}
+
+  /** A recording started (for this call, when one is detected — else the first call seen during it). */
+  recording(call: Detection | null): void { this.cancel(); this.call = call; this.micSeen = call?.source === "mic"; }
+  /** The recording ended for any reason. */
+  idle(): void { this.cancel(); this.call = null; this.micSeen = false; }
+
+  /** Each detector change while recording. */
+  update(up: Pick<TrackerUpdate, "active" | "ended">, enabled: boolean): void {
+    // A recording started before the call was detected (or from the app window) follows the first call seen.
+    if (!this.call && up.active) { this.call = up.active; this.micSeen = up.active.source === "mic"; }
+    const call = this.call;
+    if (!call) return;
+    const same = !!up.active && sameCall(up.active, call);
+    if (same && up.active!.source === "mic") this.micSeen = true;
+    const present = same && !(this.micSeen && up.active!.source !== "mic");
+    if (present) { this.cancel(); return; } // it's back (or never left)
+    if (enabled && !this.timer) {
+      const wait = same ? this.titleOnlyGraceMs : this.graceMs;
+      this.timer = this.timers.set(() => { this.timer = null; if (this.call === call) this.stop(); }, wait);
+    }
+  }
+
+  private cancel(): void {
+    if (this.timer) this.timers.clear(this.timer);
+    this.timer = null;
   }
 }
 
@@ -310,6 +436,17 @@ export function parsePactlSourceOutputs(text: string): MicConsumer[] {
     if (!name) continue;
     if (/pavucontrol|pulseaudio|pipewire|peak detect/i.test(`${name} ${prop("application.id") ?? ""} ${prop("media.name") ?? ""}`)) continue;
     out.push({ name: appName(binary || name), path: binary });
+  }
+  return out;
+}
+
+/** Windows: image names from `tasklist /fo csv /nh` ("CptHost.exe","1234","Console","1","12,345 K");
+ *  the "INFO: No tasks are running…" line when nothing matched a filter yields nothing. */
+export function parseTasklistCsv(text: string): string[] {
+  const out: string[] = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const m = line.match(/^"([^"]+)","\d+"/);
+    if (m) out.push(m[1]);
   }
   return out;
 }

@@ -180,6 +180,33 @@ describe("MeetingController — stop mirrors Capture.tsx", () => {
     expect(close).toBeLessThan(proc);
   });
 
+  it("asks which project before writing the notes, and passes the answer on", async () => {
+    const p = makeProvider();
+    const api = makeApi();
+    const ctrl = new MeetingController({ provider: p.provider, api, chooseProject: async () => 7 });
+    await ctrl.start();
+    await ctrl.stop();
+    expect(api.processSession).toHaveBeenCalledWith(42, 7);
+  });
+
+  it("asks before the last audio has finished transcribing", async () => {
+    const p = makeProvider();
+    const api = makeApi();
+    let release!: () => void;
+    (api.ingestWindow as any).mockImplementation(() => new Promise((r) => { release = () => r({ turns: [] }); }));
+    const asked = vi.fn(async () => null);
+    const ctrl = new MeetingController({ provider: p.provider, api, chooseProject: asked });
+    await ctrl.start();
+    p.emitWindow(voicedWindow(0, [0]));
+    const stopping = ctrl.stop();
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+    expect(api.processSession).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(api.ingestWindow).toHaveBeenCalled());
+    release();
+    await stopping;
+    expect(api.processSession).toHaveBeenCalledWith(42, null);
+  });
+
   it("teardown() on unmount tears down a live capture without processing", async () => {
     const p = makeProvider();
     const api = makeApi();
@@ -265,6 +292,8 @@ vi.mock("../../local/repo", () => ({
   getSettings: vi.fn(async () => ({ transcript_lang: "verbatim" })),
   getMe: vi.fn(async () => ({ id: 9 })),
   insertTurn: vi.fn(async (row: any) => { insertCalls.push(row); return insertCalls.length; }),
+  // ingest is idempotent per (session, window, channel): it replaces that window's lines in one go.
+  replaceWindowTurns: vi.fn(async (_sid: number, _w: number, _ch: unknown, rows: any[]) => rows.map((r) => insertCalls.push(r))),
 }));
 
 describe("ingestWindow — F4 channel attribution reached (meeting path)", () => {
@@ -315,5 +344,86 @@ describe("ingestWindow — F4 channel attribution reached (meeting path)", () =>
     expect(insertCalls[0].session_speaker_label).toBe("A");
     expect(insertCalls[0].person_id).toBe(null);
     expect(insertCalls[0].voiceprint).toEqual([0.5]);
+  });
+});
+
+// --- reliability: spool, retries, deadlines --------------------------------------------------
+import { fakeSpool } from "./fakeSpool";
+
+describe("MeetingController — never drops a window", () => {
+  it("spools each window (and the window in progress) and clears it once transcribed", async () => {
+    const p = makeProvider();
+    const api = makeApi();
+    const s = fakeSpool();
+    const ctrl = new MeetingController({ provider: p.provider, api, spool: s.spool, retryDelaysMs: [0, 0] });
+    await ctrl.start();
+    expect(s.spool.begin).toHaveBeenCalledWith(42, { kind: "meeting" });
+    p.opts?.onPartial?.({ index: 0, part: 0, pcm: new Int16Array(8), sampleRate: 48000 });
+    expect(s.partials).toEqual([{ sid: 42, index: 0, part: 0 }]);
+    p.emitWindow(voicedWindow(0, [0, 1]));
+    await ctrl.stop();
+    expect(s.committed).toEqual([{ sid: 42, index: 0, n: 2 }]);
+    expect(s.entries.size).toBe(0);
+    expect(s.stopped).toEqual([42]);
+  });
+
+  it("a silent window still commits (no parts) so its partials are dropped", async () => {
+    const p = makeProvider();
+    const s = fakeSpool();
+    const ctrl = new MeetingController({ provider: p.provider, api: makeApi(), spool: s.spool });
+    await ctrl.start();
+    p.emitWindow(makeWindow(0));
+    await ctrl.stop();
+    expect(s.committed).toEqual([{ sid: 42, index: 0, n: 0 }]);
+  });
+
+  it("retries a window whose transcription failed, then counts it as failed and keeps it", async () => {
+    const p = makeProvider();
+    const api = makeApi({ ingestWindow: vi.fn(async () => { throw new Error("engine crashed"); }) as any });
+    const s = fakeSpool();
+    const failed: number[] = [];
+    const ctrl = new MeetingController({ provider: p.provider, api, spool: s.spool, retryDelaysMs: [0, 0], onFailedParts: (n) => failed.push(n) });
+    await ctrl.start();
+    p.emitWindow(voicedWindow(0, [1]));
+    await ctrl.stop();
+    expect(api.ingestWindow).toHaveBeenCalledTimes(3);
+    expect(failed).toEqual([1]);
+    expect([...s.entries.values()][0].failed).toBe(true);
+    expect(api.processSession).toHaveBeenCalledWith(42); // the notes are still written from the rest
+  });
+
+  it("Stop never hangs: past the drain deadline the notes are written, then refreshed when the rest lands", async () => {
+    const p = makeProvider();
+    let release!: () => void;
+    const api = makeApi({ ingestWindow: vi.fn(() => new Promise((r) => { release = () => r({ turns: [] }); })) as any });
+    const processed: number[] = [];
+    const ctrl = new MeetingController({ provider: p.provider, api, drainDeadlineMs: 30, onProcessed: (_r, sid) => { processed.push(sid); } });
+    await ctrl.start();
+    p.emitWindow(voicedWindow(0, [0]));
+    await ctrl.stop();
+    expect(api.processSession).toHaveBeenCalledTimes(1);
+    release();
+    await vi.waitFor(() => expect(api.processSession).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(processed).toEqual([42, 42]));
+  });
+
+  it("an unanswered project question doesn't hold the notes back past its deadline", async () => {
+    const p = makeProvider();
+    const api = makeApi();
+    const ctrl = new MeetingController({ provider: p.provider, api, projectDeadlineMs: 20, chooseProject: () => new Promise(() => {}) });
+    await ctrl.start();
+    await ctrl.stop();
+    expect(api.processSession).toHaveBeenCalledWith(42);
+  });
+
+  it("losing every device ends the recording with a readable message and still writes the notes", async () => {
+    const p = makeProvider();
+    const api = makeApi();
+    const errors: (string | null)[] = [];
+    const ctrl = new MeetingController({ provider: p.provider, api, onError: (m) => errors.push(m) });
+    await ctrl.start();
+    p.emitError(new Error(STREAM_ENDED_MESSAGE));
+    await vi.waitFor(() => expect(api.processSession).toHaveBeenCalledWith(42));
+    expect(errors.filter(Boolean).at(-1)).toMatch(/What was recorded is being saved/);
   });
 });

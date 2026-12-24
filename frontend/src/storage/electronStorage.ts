@@ -6,13 +6,13 @@
 //
 // Importing this module pulls in NO native code (it only calls the preload bridge), so it's safe in
 // the shared renderer/PWA bundle — though it's only ever USED when the Electron bridge is present.
-import type { RunResult, StorageProvider } from "./StorageProvider";
+import type { BatchStatement, RunResult, StorageProvider } from "./StorageProvider";
 
 /** The preload bridge shape (electron/preload.ts). `db` is the typed invoke channel to the main
  *  process's `sutra:db` handler. */
 interface DesktopBridge {
   isDesktop: true;
-  db: (op: "q" | "run" | "exec" | "persist", sql: string, params: any[]) => Promise<any>;
+  db: (op: "q" | "run" | "exec" | "persist" | "batch", sql: string, params: any[]) => Promise<any>;
 }
 
 function bridge(): DesktopBridge {
@@ -38,6 +38,11 @@ export function createElectronStorageProvider(): StorageProvider {
     },
     async persist(): Promise<void> {
       await bridge().db("persist", "", []);
+    },
+    // The whole batch crosses IPC once and commits once in the main process ("params" carries the list).
+    async batch(statements: BatchStatement[]): Promise<{ changes: number }> {
+      if (!statements.length) return { changes: 0 };
+      return (await bridge().db("batch", "", statements)) as { changes: number };
     },
   };
 }

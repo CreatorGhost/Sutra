@@ -16,13 +16,13 @@ export interface TranscribeOpts { prompt?: string; translate?: boolean; voicepri
 /** Cleanup options. `mode` picks English-translate vs keep-script. The optional project-context fields are
  *  user-authored grounding: `glossary` is a canonical-spelling line (spelling correction ONLY) and `brief`/
  *  `roleConstraint` are delimited, untrusted-transcript-guarded background. All optional — absent = today. */
-export interface RefineOpts { mode?: string; glossary?: string; brief?: string; roleConstraint?: string }
+export interface RefineOpts { mode?: string; glossary?: string; brief?: string; roleConstraint?: string; priority?: JobPriority }
 
 export interface Provider {
   /** Diarized STT. The ONLY method that ever receives audio. Audio is in-flight only, never persisted. */
   transcribeDiarize(audio: Blob, filename: string, opts?: TranscribeOpts): Promise<Transcription>;
   /** Structured extraction against a strict JSON schema. Text only. */
-  extract(jsonSchema: object, system: string, user: string): Promise<any>;
+  extract(jsonSchema: object, system: string, user: string, opts?: ExtractOpts): Promise<any>;
   /** Text→text translation to English (English mode). 1:1 by index; returns English translations,
    *  proper nouns/names kept verbatim. Text only. */
   translate(texts: string[]): Promise<string[]>;
@@ -37,12 +37,55 @@ export interface Provider {
   embed(texts: string[]): Promise<number[][]>;
   /** Cross-encoder / LLM relevance scores in [0,1]. Text only. */
   rerank(query: string, docs: string[]): Promise<number[]>;
-  /** Grounded chat answer against a strict JSON schema. Text only. */
-  chat(jsonSchema: object, system: string, user: string): Promise<any>;
+  /** Grounded chat answer against a strict JSON schema. Text only. With a `scope` (Ask about a project)
+   *  an agent engine may also read the project's code folders, read-only. */
+  chat(jsonSchema: object, system: string, user: string, scope?: AskScope | null): Promise<any>;
   readonly id: string;
   /** Which engine transcribes, when it differs from `id` ("cloud" | "local"). Voiceprints and the
    *  English translate pass only exist on the cloud path. */
   readonly sttId?: string;
   /** False when this engine can't embed text (local agents): search falls back to keywords only. */
   readonly canEmbed?: boolean;
+}
+
+/** What an Ask is about: the project (by name, for a paired Mac to find), its code folders on THIS
+ *  device (none on a phone, or when code access is off) and the meeting's cross-device uid. */
+export interface AskScope {
+  projectId?: number | null;
+  projectName?: string | null;
+  folders?: string[];
+  meetingUid?: string | null;
+  /** Agent engines: an Ask is interactive unless said otherwise. */
+  priority?: JobPriority;
+  /** Someone is watching the answer arrive: the answer text so far (never raw JSON) as the engine writes
+   *  it — "" when it starts over (a retry, or the next engine after one failed). Engines that can't stream
+   *  (the cloud, a paired Mac, Codex) never call it; the answer just arrives whole. Never sent anywhere. */
+  onDelta?: (textSoFar: string) => void;
+}
+
+/** Extra inputs for one extraction: screenshots of a meeting (desktop agent engines that can see), and
+ *  whether someone is waiting on it ("interactive": notes asked for now) — agent engines run those
+ *  ahead of background jobs. Missing = background. */
+export interface ExtractOpts {
+  images?: { session: number; frames: { name: string; label: string }[] };
+  priority?: JobPriority;
+}
+
+/** Whether someone is waiting on an AI job. Agent engines run "interactive" jobs (an Ask, notes asked for
+ *  now) ahead of "background" ones (clean-up, translation, automatic minutes, recovery). */
+export type JobPriority = "interactive" | "background";
+
+/** The same provider, with every extract / chat / refine call marked `priority` (unless the call says
+ *  otherwise). Works through wrappers (ComposedProvider, a paired Mac) because the flag travels in the
+ *  calls' own options; engines that don't queue ignore it. */
+export function withPriority<P extends Provider>(provider: P, priority: JobPriority): P {
+  return new Proxy(provider, {
+    get(target, key) {
+      if (key === "extract") return (s: object, sys: string, u: string, o?: ExtractOpts) => target.extract(s, sys, u, { ...o, priority: o?.priority ?? priority });
+      if (key === "chat") return (s: object, sys: string, u: string, scope?: AskScope | null) => target.chat(s, sys, u, { ...scope, priority: scope?.priority ?? priority });
+      if (key === "refine") return (t: string[], o?: RefineOpts) => target.refine(t, { ...o, priority: o?.priority ?? priority });
+      const v = Reflect.get(target, key, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
 }

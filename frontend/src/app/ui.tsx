@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { plainMessage, rawText } from "./messages";
 
 /** App icon from the OS when we have it, else a letter glyph. */
 export function AppIcon({ src, name, size = 22, className = "app-icon" }: { src?: string; name?: string | null; size?: number; className?: string }) {
@@ -17,6 +18,18 @@ export function LevelBars({ level, count = 5 }: { level: number; count?: number 
         <i key={i} style={{ height: `${Math.max(3, Math.round(3 + l * shape[i % shape.length] * 15))}px` }} />
       ))}
     </span>
+  );
+}
+
+/** The live orb: a ring of the thread gradient that swells with your voice while recording, breathes
+ *  while idle, and spins while the notes are being written. */
+export function LiveOrb({ level = 0, state, children }: { level?: number; state: "ready" | "rec" | "busy"; children?: ReactNode }) {
+  const l = Math.min(1, Math.max(0, level * 6)); // same stretch as LevelBars
+  return (
+    <div className={`orb ${state}`} style={{ ["--lvl" as any]: l.toFixed(3) }} aria-hidden>
+      <i className="orb-haze" /><i className="orb-ring" />
+      <span className="orb-core">{children}</span>
+    </div>
   );
 }
 
@@ -41,15 +54,18 @@ export function Popover({ trigger, children, open, onOpenChange }: {
   );
 }
 
-/** Transient confirmation ("Copied"). */
-export function useToast(): [ReactNode, (msg: string) => void] {
+/** How long a toast stays: long enough to read (about 55 ms a character), 1.8–7 s. */
+export const toastMs = (msg: string) => Math.min(7000, Math.max(1800, msg.length * 55));
+
+/** Transient confirmation ("Copied"). `ms` overrides how long it stays. */
+export function useToast(): [ReactNode, (msg: string, ms?: number) => void] {
   const [msg, setMsg] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const show = (m: string) => {
+  const show = useCallback((m: string, ms?: number) => {
     setMsg(m);
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setMsg(null), 1800);
-  };
+    timer.current = setTimeout(() => setMsg(null), ms ?? toastMs(m));
+  }, []);
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
   return [msg ? <div className="toast" role="status">{msg}</div> : null, show];
 }
@@ -58,17 +74,13 @@ export function Switch({ checked, onChange, label }: { checked: boolean; onChang
   return <button type="button" className="switch" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} />;
 }
 
-/** Friendly error text: never leak raw SQL/engine errors. */
+/** Friendly error text: never leak raw SQL/engine errors, stack traces, "[object …]" or vendor names
+ *  (see messages.ts). The raw text goes to the console when it was hidden. */
 export function friendlyError(e: unknown): string {
-  const raw = String((e as any)?.message ?? e ?? "").replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, "");
-  const dbDown = raw.match(/SUTRA_DB_UNAVAILABLE:\s*(.*)$/s);
-  if (dbDown) return dbDown[1].trim();
-  if (/executesql|no such (module|table|column)|sqlite|sql logic|fts5|datatype mismatch|near "/i.test(raw)) {
-    console.error("[sutra]", raw);
-    return "Something went wrong reading your notes. Try restarting Sutra.";
-  }
-  if (/unreachable|failed to fetch|networkerror/i.test(raw)) return "Can't reach the Sutra service — check your connection.";
-  return raw || "Something went wrong.";
+  const out = plainMessage(e);
+  const raw = rawText(e);
+  if (raw && out !== raw && !/SUTRA_DB_UNAVAILABLE/.test(raw)) console.warn("[sutra]", raw);
+  return out;
 }
 
 /** The real app logo (Google Chrome, WhatsApp, Zoom…) from the OS, via the desktop bridge. */

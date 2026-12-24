@@ -20,23 +20,51 @@ import type { StorageProvider } from "../src/storage/StorageProvider";
 const KEY_FILE = "sutra.key"; // safeStorage-sealed ciphertext, NOT a plaintext key
 const DB_FILE = "sutra.db";
 
-/** Load the sealed key from userData, or mint + seal a fresh one on first run. Returns the plaintext
- *  hex key, which stays only in this process's memory. */
-function provisionKey(): string {
-  const keyPath = join(app.getPath("userData"), KEY_FILE);
-  if (existsSync(keyPath) && safeStorage.isEncryptionAvailable()) {
-    try {
-      return safeStorage.decryptString(readFileSync(keyPath));
-    } catch {
-      /* corrupt/rotated OS key — fall through and re-mint (a fresh DB will be created) */
+/** Marks a key file holding the key itself (hex) because the OS keychain wasn't available when it was
+ *  made — the same fallback recordingMedia.ts loadKey uses. safeStorage output starts "v10"/"v11", so a
+ *  sealed file can never begin with this. The file is written 0600 (owner-only; on Windows it inherits the
+ *  per-user profile ACL of userData). */
+export const UNSEALED_KEY_MARKER = "SUTRA-UNSEALED-KEY-V1\n";
+
+/** Load the key from userData, or mint + save a fresh one on first run. Returns the plaintext hex key,
+ *  which stays only in this process's memory. Two on-disk forms: sealed by the OS keychain (normal) or,
+ *  when no keychain was available at first run, the key itself behind UNSEALED_KEY_MARKER — never a
+ *  database whose key was not saved (that database could not be opened after a quit). An existing key
+ *  that can't be opened right now (keychain locked, access denied after the app's signature changed) is
+ *  NEVER replaced — that would lose the database for good; opening fails with a fix instead, and the
+ *  next launch can retry. The key file is only ever created, never overwritten ("wx"). */
+export function provisionKey(dir: string, box: { available: boolean; seal(k: string): Buffer; open(b: Buffer): string }): string {
+  const keyPath = join(dir, KEY_FILE);
+  if (existsSync(keyPath)) {
+    const bytes = readFileSync(keyPath);
+    const marker = Buffer.from(UNSEALED_KEY_MARKER, "utf8");
+    if (bytes.subarray(0, marker.length).equals(marker)) {
+      const key = bytes.subarray(marker.length).toString("utf8").trim();
+      if (/^[0-9a-f]{64}$/i.test(key)) return key;
+      throw new Error(KEY_DAMAGED);
     }
+    if (!box.available) throw new Error(KEY_LOCKED);
+    try { return box.open(bytes); } catch { throw new Error(KEY_LOCKED); }
   }
+  if (existsSync(join(dir, DB_FILE))) throw new Error("Sutra's database is here but its key file (sutra.key) is missing, so it can't be opened. Restore sutra.key from a backup — Sutra won't create a new one over your data.");
   const key = randomBytes(32).toString("hex");
-  if (safeStorage.isEncryptionAvailable()) {
-    writeFileSync(keyPath, safeStorage.encryptString(key));
-  }
+  // Saved BEFORE the database is created with it; if saving fails, so does opening (nothing is lost).
+  const data = box.available ? box.seal(key) : Buffer.from(UNSEALED_KEY_MARKER + key, "utf8");
+  writeFileSync(keyPath, data, { mode: 0o600, flag: "wx" });
   return key;
 }
+export const KEY_DAMAGED = "Sutra's key file (sutra.key) is damaged, so your data can't be opened. Restore sutra.key from a backup — Sutra won't create a new one over your data.";
+/** Why the sealed key can't be opened, and what to do — in the words of this computer's own key store. */
+export function keyLockedMessage(platform: NodeJS.Platform): string {
+  if (platform === "win32") {
+    return "Sutra couldn't unlock your data's key. Windows protects it with your Windows account (DPAPI), so only that account on this PC can open it — not another account or PC, and not after an administrator reset the account's password. Your meetings are untouched. Signed in as yourself on the PC where you set Sutra up? Quit and reopen Sutra. Otherwise, start over from a Sutra backup: quit Sutra, move sutra.db and sutra.key out of Sutra's data folder (%APPDATA%\\Sutra), reopen it and use Settings → Backup & restore.";
+  }
+  if (platform === "linux") {
+    return "Sutra couldn't unlock your data's key from your system keyring (it may be locked or not running). Your meetings are untouched. Unlock the keyring — signing in to the desktop normally does — then quit and reopen Sutra.";
+  }
+  return "Sutra couldn't unlock your data's key from the macOS keychain (it may have asked for access and been denied, or the keychain is locked). Your meetings are untouched. Quit and reopen Sutra, and choose “Always Allow” when macOS asks.";
+}
+export const KEY_LOCKED = keyLockedMessage(process.platform);
 
 let storage: StorageProvider | null = null;
 let openError: string | null = null;
@@ -65,7 +93,11 @@ export function initDesktopStorage(): string | null {
   try {
     storage = openDesktopStorage({
       filename: join(app.getPath("userData"), DB_FILE),
-      key: provisionKey(),
+      key: provisionKey(app.getPath("userData"), {
+        get available() { return safeStorage.isEncryptionAvailable(); },
+        seal: (k) => safeStorage.encryptString(k),
+        open: (b) => safeStorage.decryptString(b),
+      }),
     });
   } catch (e) {
     openError = describe(e);
@@ -85,9 +117,20 @@ export function initDesktopStorage(): string | null {
         return s.exec(sql);
       case "persist":
         return s.persist();
+      case "batch":
+        return s.batch(Array.isArray(params) ? params : []);
       default:
         throw new Error(`unknown sutra:db op: ${op}`);
     }
   });
   return openError;
+}
+
+/** Checkpoint the WAL and close the database at quit, so sutra.db alone holds everything (a user copying
+ *  the file, or Windows, which can't move a file another handle has open). Safe to call twice. */
+export async function closeDesktopStorage(): Promise<void> {
+  const s = storage;
+  storage = null;
+  openError = openError ?? "Sutra is closing.";
+  await s?.close?.().catch(() => {});
 }

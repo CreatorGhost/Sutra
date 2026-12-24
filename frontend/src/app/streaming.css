@@ -1,0 +1,24 @@
+/* An answer still being written (StreamingAnswer.tsx): a thin caret after its last word. It sits on the
+   last paragraph, heading, quote or list item, so it reads as part of the text rather than a new line. */
+.md-streaming > :is(p, h1, h2, h3, h4, h5, h6, blockquote):last-child::after,
+.md-streaming > :is(ul, ol):last-child > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.55;
+  animation: stream-caret 1.05s steps(1, end) infinite;
+}
+
+@keyframes stream-caret {
+  50% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .md-streaming > :is(p, h1, h2, h3, h4, h5, h6, blockquote):last-child::after,
+  .md-streaming > :is(ul, ol):last-child > li:last-child::after { animation: none; }
+}

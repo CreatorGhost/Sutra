@@ -1,13 +1,15 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
-  DetectionTracker,
+  AutoStop, DetectionTracker,
   appFromBundleId,
   appName,
+  browserFromWindowTitle,
   bundlePath,
   macAppCandidates,
   detectMeeting,
   parsePactlSourceOutputs,
   parseUrlList,
+  parseTasklistCsv,
   parseWindowsMicRegistry,
   serviceForUrl,
 } from "../meetingRules";
@@ -108,6 +110,30 @@ describe("DetectionTracker", () => {
     expect(end.ended?.key).toBe(meet.key);
   });
 
+  it("the same call seen through another signal is not a new call (no mid-meeting auto-stop)", () => {
+    const t = new DetectionTracker(2, 3);
+    t.update(meet);
+    t.update(meet);
+    // A window title names it "Browser|Google Meet"; the mic alone, before the tab matches, "Google Chrome|".
+    const viaTitle = { app: "Browser", service: "Google Meet", source: "window" as const, key: "Browser|Google Meet" };
+    const viaMic = { app: "Google Chrome", source: "mic" as const, key: "Google Chrome|" };
+    for (const d of [viaTitle, viaTitle, viaTitle, viaMic, viaMic, viaMic]) {
+      const up = t.update(d);
+      expect(up.ended).toBeUndefined();
+      expect(up.active).toMatchObject({ key: meet.key, app: "Google Chrome", service: "Google Meet" });
+    }
+    // Hanging up still ends it — under the key the recording was started with.
+    t.update(null); t.update(null);
+    expect(t.update(null).ended?.key).toBe(meet.key);
+  });
+
+  it("a different meeting service on the same app is a new call", () => {
+    const t = new DetectionTracker(1, 3);
+    t.update(meet);
+    const zoomWeb = { app: "Google Chrome", service: "Zoom", source: "tab" as const, key: "Google Chrome|Zoom" };
+    expect(t.update(zoomWeb).ended?.key).toBe(meet.key);
+  });
+
   it("a single flicker never raises", () => {
     const t = new DetectionTracker(2, 3);
     t.update(meet);
@@ -123,6 +149,79 @@ describe("DetectionTracker", () => {
     expect(t.update(meet).visible).toBe(false);
     t.update(null); // call ended
     expect(t.update(meet).visible).toBe(true);
+  });
+});
+
+describe("AutoStop (stop when the call ends, with a grace period)", () => {
+  const meet = { app: "Google Chrome", service: "Google Meet", source: "tab" as const, key: "Google Chrome|Google Meet" };
+  const viaTitle = { app: "Browser", service: "Google Meet", source: "window" as const, key: "Browser|Google Meet" };
+  function harness() {
+    let pending: (() => void) | null = null;
+    let waited = 0;
+    const stop = vi.fn();
+    const a = new AutoStop(stop, 45_000, 120_000, { set: (fn, ms) => { pending = fn; waited = ms; return 1; }, clear: () => { pending = null; } });
+    return { a, stop, fire: () => { const f = pending; pending = null; f?.(); }, get pending() { return pending; }, get waited() { return waited; } };
+  }
+
+  it("a call that vanishes and comes back (switching Chrome tabs) never stops the recording", () => {
+    const h = harness();
+    h.a.recording(meet);
+    h.a.update({ active: null, ended: meet }, true); // gone: grace period starts
+    expect(h.pending).not.toBeNull();
+    h.a.update({ active: viaTitle }, true);           // back, under another name
+    expect(h.pending).toBeNull();
+    h.fire();
+    expect(h.stop).not.toHaveBeenCalled();
+  });
+
+  it("stops once the call stays gone, and only when the setting is on", () => {
+    const h = harness();
+    h.a.recording(meet);
+    h.a.update({ active: null, ended: viaTitle }, true);
+    h.fire();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    const off = harness();
+    off.a.recording(meet);
+    off.a.update({ active: null, ended: meet }, false);
+    expect(off.pending).toBeNull();
+  });
+
+  it("a recording with no call yet is left alone, and a stopped one is never auto-stopped", () => {
+    const h = harness();
+    h.a.recording(null);
+    h.a.update({ active: null, ended: meet }, true);
+    expect(h.pending).toBeNull();
+    h.a.recording(meet);
+    h.a.update({ active: null, ended: meet }, true);
+    h.a.idle();
+    h.fire();
+    expect(h.stop).not.toHaveBeenCalled();
+  });
+
+  it("a recording started before the call was detected follows the first call seen", () => {
+    const h = harness();
+    h.a.recording(null);
+    h.a.update({ active: viaTitle }, true);   // the Meet shows up mid-recording: adopted
+    expect(h.pending).toBeNull();
+    h.a.update({ active: null }, true);       // and later goes away for good
+    h.fire();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("once the call held the mic, a leftover 'Meet – …' title doesn't keep it alive", () => {
+    const viaMic = { ...meet, source: "mic" as const };
+    const h = harness();
+    h.a.recording(viaTitle);
+    h.a.update({ active: viaMic }, true);     // Chrome holding the mic: the call is live
+    expect(h.pending).toBeNull();
+    h.a.update({ active: viaTitle }, true);   // left the call: mic released, only the tab title remains
+    expect(h.pending).not.toBeNull();
+    expect(h.waited).toBe(120_000);           // longer: it could be a mute in an app that releases the mic
+    h.a.update({ active: viaMic }, true);     // unmuted / back within the grace period: keep recording
+    expect(h.pending).toBeNull();
+    h.a.update({ active: viaTitle }, true);
+    h.fire();
+    expect(h.stop).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -174,5 +273,57 @@ describe("platform parsers", () => {
   it("pulls URLs out of osascript list output", () => {
     expect(parseUrlList("https://meet.google.com/abc-defg-hij, https://github.com/x, missing value"))
       .toEqual(["https://meet.google.com/abc-defg-hij", "https://github.com/x"]);
+  });
+});
+
+describe("Windows: browsers on the mic, window titles, tasklist", () => {
+  const chrome = { name: "Google Chrome", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" };
+  const edge = { name: "Microsoft Edge", path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" };
+
+  it("names the browser from its window title", () => {
+    expect(browserFromWindowTitle("Meet - abc-defg-hij - Google Chrome")).toBe("Google Chrome");
+    // Edge puts a zero-width space in its name, and the profile before it.
+    expect(browserFromWindowTitle("Meeting with Priya | Microsoft Teams and 2 more pages - Work - Microsoft\u200b Edge")).toBe("Microsoft Edge");
+    expect(browserFromWindowTitle("Zoom Meeting — Mozilla Firefox")).toBe("Firefox");
+    expect(browserFromWindowTitle("Whereby — Mozilla Firefox Private Browsing")).toBe("Firefox");
+    expect(browserFromWindowTitle("Inbox - Brave")).toBe("Brave Browser");
+    expect(browserFromWindowTitle("Meet - abc-defg-hij")).toBeNull(); // macOS titles never say
+    expect(browserFromWindowTitle("Zoom Meeting")).toBeNull();
+  });
+
+  it("a browser holding the mic is a call only with a meeting window open — reported under the service", () => {
+    const win = { browserNeedsService: true };
+    // Voice typing in Chrome: no meeting anywhere → no call.
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Google Docs - Google Chrome" }] })).toBeNull();
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Meet - abc-defg-hij - Google Chrome" }] }))
+      .toMatchObject({ app: "Google Chrome", service: "Google Meet", source: "mic", key: "Google Chrome|Google Meet" });
+    expect(detectMeeting({ ...win, micConsumers: [edge], windows: [{ title: "Meeting with Priya | Microsoft Teams - Work - Microsoft\u200b Edge" }] }))
+      .toMatchObject({ app: "Microsoft Edge", service: "Microsoft Teams", source: "mic" });
+    // Another browser's meeting doesn't make Chrome's mic use a call (that one is reported by its title alone).
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Meet - abc-defg-hij — Mozilla Firefox" }] }))
+      .toMatchObject({ app: "Firefox", service: "Google Meet", source: "window" });
+    // A meeting window whose owner the title doesn't name (an installed web app) still counts.
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Meet - abc-defg-hij" }] }))
+      .toMatchObject({ app: "Google Chrome", service: "Google Meet", source: "mic" });
+    // Call apps are unaffected.
+    expect(detectMeeting({ ...win, micConsumers: [{ name: "Zoom", path: "C:\\Users\\me\\AppData\\Roaming\\Zoom\\bin\\Zoom.exe" }] }))
+      .toMatchObject({ app: "Zoom", service: "Zoom", source: "mic" });
+    // Off (macOS, Linux): unchanged — the browser on the mic is reported as before.
+    expect(detectMeeting({ micConsumers: [chrome] })).toMatchObject({ app: "Google Chrome", source: "mic" });
+  });
+
+  it("a meeting seen only in a window title carries the browser showing it", () => {
+    expect(detectMeeting({ windows: [{ title: "Meet - abc-defg-hij - Google Chrome" }] }))
+      .toMatchObject({ app: "Google Chrome", service: "Google Meet", source: "window" });
+    expect(detectMeeting({ windows: [{ title: "Zoom Meeting - Microsoft\u200b Edge" }] }))
+      .toMatchObject({ app: "Microsoft Edge", service: "Zoom" });
+    expect(detectMeeting({ windows: [{ title: "Zoom Meeting" }] })).toMatchObject({ app: "Zoom", service: "Zoom" });
+    expect(detectMeeting({ windows: [{ title: "Meet - abc-defg-hij" }] })).toMatchObject({ app: "Browser", service: "Google Meet" });
+  });
+
+  it("parses tasklist CSV output (and its no-match notice)", () => {
+    expect(parseTasklistCsv('"CptHost.exe","8120","Console","1","24,512 K"\r\n"Zoom.exe","7000","Console","1","180,000 K"\r\n')).toEqual(["CptHost.exe", "Zoom.exe"]);
+    expect(parseTasklistCsv("INFO: No tasks are running which match the specified criteria.\r\n")).toEqual([]);
+    expect(detectMeeting({ processes: parseTasklistCsv('"CptHost.exe","8120","Console","1","24,512 K"') })).toMatchObject({ app: "Zoom", source: "process" });
   });
 });
