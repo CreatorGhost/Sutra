@@ -268,6 +268,7 @@ def test_client_ip_cannot_be_chosen_by_the_client(monkeypatch):
     assert _client_ip(req()) == "10.0.0.2"
     monkeypatch.setattr(settings, "trusted_proxy_hops", 2)
     assert _client_ip(req("1.1.1.1, 203.0.113.7, 172.68.0.1")) == "203.0.113.7"
+    assert _client_ip(req("1.1.1.1")) == "10.0.0.2"  # came round our proxies
     monkeypatch.setattr(settings, "trust_forwarded_for", False)
     assert _client_ip(req("9.9.9.9")) == "10.0.0.2"
 
