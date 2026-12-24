@@ -18,6 +18,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.PixelFormat;
@@ -62,7 +63,7 @@ public class DictationService extends AccessibilityService implements SharedPref
     static DictationService instance;
     /** Set when Sutra sends the user to Accessibility settings, to bring them back once it's on. */
     static boolean returnToApp;
-    static final int NOTIF_OFF = 4712;
+    static final int NOTIF_OFF = 4712, NOTIF_ON = 4713;
     static final String EXTRA_OPEN = "sutra.open";
 
     private static final String TAG = "SutraDictation";
@@ -105,6 +106,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         instance = this;
         store.prefs.edit().putBoolean("wasOn", true).apply();
         store.setLast("on");
+        stayForeground();
         getSystemService(NotificationManager.class).cancel(NOTIF_OFF);
         if (returnToApp) {
             returnToApp = false;
@@ -137,6 +139,7 @@ public class DictationService extends AccessibilityService implements SharedPref
 
     @Override
     public void onSharedPreferenceChanged(SharedPreferences p, String key) {
+        if ("stayOn".equals(key)) stayForeground();
         if ("size".equals(key) && state == State.IDLE) { detach(); build(); }
         check();
         if (store.snoozed()) ui.postDelayed(checkNow, DictationStore.SNOOZE_MS + 500);
@@ -162,6 +165,27 @@ public class DictationService extends AccessibilityService implements SharedPref
             return;
         }
         checkSoon();
+    }
+
+    /** Phones clear or battery-stop background apps, and a force stop also turns accessibility off. As a
+     *  foreground service Sutra counts as an app in use. Best effort: some makers' cleaners still stop it. */
+    private void stayForeground() {
+        try {
+            if (!store.stayOn()) { stopForeground(STOP_FOREGROUND_REMOVE); return; }
+            getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel("sutra_bubble", "Voice typing is on", NotificationManager.IMPORTANCE_MIN));
+            Notification n = new Notification.Builder(this, "sutra_bubble")
+                .setSmallIcon(R.drawable.ic_dictation_mic)
+                .setContentTitle("Voice typing is on")
+                .setContentText("The mic appears when you open a text field")
+                .setContentIntent(PendingIntent.getActivity(this, 1, new Intent(this, MainActivity.class).putExtra(EXTRA_OPEN, "dictation"),
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
+                .setOngoing(true).setShowWhen(false).build();
+            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_ON, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            else startForeground(NOTIF_ON, n);
+        } catch (RuntimeException e) { // not allowed on this phone right now: the bubble works without it
+            Log.w(TAG, "couldn't stay in the foreground", e);
+        }
     }
 
     /** Bank and UPI apps refuse to work while an app from outside the Play Store has accessibility access, so

@@ -61,6 +61,7 @@ public class DictationPlugin extends Plugin {
             .put("hasKey", store.apiKey() != null)
             .put("restricted", restricted())
             .put("offInPayApps", store.offInPayApps())
+            .put("stayOn", store.stayOn())
             .put("enabled", store.enabled())
             .put("snoozed", store.snoozed())
             .put("language", store.language())
@@ -135,6 +136,7 @@ public class DictationPlugin extends Plugin {
     public void set(PluginCall call) {
         SharedPreferences.Editor e = store.prefs.edit();
         if (call.hasOption("enabled")) e.putBoolean("enabled", call.getBoolean("enabled", true));
+        if (call.hasOption("stayOn")) e.putBoolean("stayOn", call.getBoolean("stayOn", true));
         if (call.hasOption("offInPayApps")) e.putBoolean("offInPayApps", call.getBoolean("offInPayApps", true));
         if (call.hasOption("language")) e.putString("language", call.getString("language", Deepgram.HINGLISH));
         if (call.hasOption("size")) e.putFloat("size", Math.max(0.7f, Math.min(1.4f, call.getFloat("size", 1f))));

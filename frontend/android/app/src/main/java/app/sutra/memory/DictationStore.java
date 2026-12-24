@@ -47,6 +47,9 @@ final class DictationStore {
     /** Bank and UPI apps only object to accessibility apps from outside the Play Store. */
     boolean offInPayApps() { return prefs.getBoolean("offInPayApps", !fromPlay); }
 
+    /** A quiet, permanent notification, so "clear all" and battery savers leave the bubble alone. */
+    boolean stayOn() { return prefs.getBoolean("stayOn", true); }
+
     /** What last happened to the bubble's service: "on", "user" (its switch, or Android's floating shortcut
      *  button), or "pay". Still "on" while Android says it's off = the phone stopped Sutra. */
     String last() { return prefs.getString("last", null); }

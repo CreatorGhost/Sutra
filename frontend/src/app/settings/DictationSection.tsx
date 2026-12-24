@@ -213,6 +213,7 @@ export function DictationSection({ toast }: SectionProps) {
       </Group>
 
       <Group label="If it keeps turning off" hint={keepRunningSteps(d.brand)}>
+        <SwitchRow title="Stay on when I clear all apps" desc="Shows a small, silent notification while voice typing is on." checked={d.stayOn} onChange={(v) => void set({ stayOn: v })} />
         <Row title="Let Sutra keep running" desc={d.battery ? "Battery saving is off for Sutra. Your phone may have its own switches too:" : "Your phone may be stopping Sutra to save battery."}>
           <button className="btn sm" onClick={() => void dictation.openAppInfo().catch((e) => toast(friendlyError(e)))}>App info</button>
         </Row>
