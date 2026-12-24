@@ -15,7 +15,10 @@
     "test": "vitest run",
     "postinstall": "electron-builder install-app-deps",
     "rebuild:electron": "electron-builder install-app-deps",
-    "build:mcp": "cd ../mcp-server && npm ci && npm run build"
+    "build:mcp": "cd ../mcp-server && npm ci && npm run build",
+    "smoke": "electron . --smoke",
+    "check:package": "node scripts/check-package.mjs",
+    "icons:tray": "node scripts/gen-tray-icon.mjs"
   },
   "dependencies": {
     "@capacitor-community/sqlite": "^6.0.2",
@@ -30,18 +33,11 @@
     "@capacitor/share": "^6.0.4",
     "@capacitor/status-bar": "^6.0.3",
     "@fontsource-variable/inter": "^5.3.0",
-    "@gsap/react": "^2.1.2",
-    "@react-three/drei": "^10.7.7",
-    "@react-three/fiber": "^9.6.1",
-    "@react-three/postprocessing": "^3.0.4",
     "better-sqlite3-multiple-ciphers": "^11.10.0",
     "electron-updater": "^6.8.9",
-    "gsap": "^3.15.0",
     "jeep-sqlite": "^2.8.0",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.468.0",
-    "maath": "^0.10.8",
-    "postprocessing": "^6.39.1",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -50,7 +46,6 @@
     "sherpa-onnx-node": "1.13.8",
     "sql.js": "^1.11.0",
     "tar": "^7.5.22",
-    "three": "^0.184.0",
     "unbzip2-stream": "^1.4.3",
     "ws": "^8.22.0"
   },
