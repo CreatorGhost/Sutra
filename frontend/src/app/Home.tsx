@@ -225,7 +225,8 @@ export function SetupPage() {
 /** Android's second first-run screen: the mic bubble that types what you say into any app. Skippable. */
 export function DictationWelcome({ onDone }: { onDone: () => void }) {
   const { d, refresh } = useDictation();
-  const ready = !!d && d.running && d.hasKey && d.mic;
+  const [batterySkipped, setBatterySkipped] = useState(false);
+  const ready = !!d && d.running && d.hasKey && d.mic && (d.battery || batterySkipped);
   useEffect(() => { if (d && !d.supported) onDone(); }, [d, onDone]);
   return (
     <div className="scroll">
@@ -233,8 +234,8 @@ export function DictationWelcome({ onDone }: { onDone: () => void }) {
         {ready
           ? <DictationLesson onDone={onDone} doneLabel="Start using Sutra" />
           : <>
-              <DictationSetup one onChange={refresh} />
-              <button className="set-disclosure phone-skip" onClick={onDone}>Not now</button>
+              <DictationSetup one onChange={refresh} onSkipBattery={() => setBatterySkipped(true)} />
+              {!(d?.running && d.hasKey && d.mic) && <button className="set-disclosure phone-skip" onClick={onDone}>Not now</button>}
             </>}
       </div>
     </div>

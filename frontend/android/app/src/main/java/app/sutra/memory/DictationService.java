@@ -104,6 +104,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         ContextCompat.registerReceiver(this, screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED);
         instance = this;
         store.prefs.edit().putBoolean("wasOn", true).apply();
+        store.setLast("on");
         getSystemService(NotificationManager.class).cancel(NOTIF_OFF);
         if (returnToApp) {
             returnToApp = false;
@@ -120,6 +121,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         ui.removeCallbacksAndMessages(null);
         detach();
         if (store != null) {
+            if (!"pay".equals(store.last())) store.setLast("user");
             store.prefs.unregisterOnSharedPreferenceChangeListener(this);
             unregisterReceiver(screenOff);
         }
@@ -174,6 +176,7 @@ public class DictationService extends AccessibilityService implements SharedPref
             .setStyle(new Notification.BigTextStyle().bigText("If the app already complained, open it again. Tap here after to turn the bubble on."))
             .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), PendingIntent.FLAG_IMMUTABLE))
             .setAutoCancel(true).build());
+        store.setLast("pay");
         disableSelf();
     }
 

@@ -1,8 +1,8 @@
 // Settings → Voice typing (Android): turn on the mic bubble that types what you say into any app, and the
 // words, snippets and history that go with it. DictationSetup is also the first-run checklist's row.
 import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, KeyRound, Mic, Plus, Trash2, X } from "lucide-react";
-import { dictation, onDictationMaybeChanged, type DictationPatch, type DictationStatus, type Snippet } from "../../lib/dictation";
+import { BatteryFull, Check, Copy, KeyRound, Mic, Plus, Trash2, X } from "lucide-react";
+import { dictation, keepRunningSteps, onDictationMaybeChanged, whyOffText, type DictationPatch, type DictationStatus, type Snippet } from "../../lib/dictation";
 import { friendlyError } from "../ui";
 import { Group, Row, SwitchRow, copy, type SectionProps } from "./kit";
 import "./settings.css";
@@ -15,7 +15,7 @@ export function useDictation() {
 }
 
 /** What's left to do before the bubble works. `one`: the first-run screen, a single step at a time, centred. */
-export function DictationSetup({ onChange, one = false }: { onChange: () => void; one?: boolean }) {
+export function DictationSetup({ onChange, one = false, onSkipBattery }: { onChange: () => void; one?: boolean; onSkipBattery?: () => void }) {
   const { d, setD } = useDictation();
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -44,12 +44,12 @@ export function DictationSetup({ onChange, one = false }: { onChange: () => void
             <button className={`btn${small} primary`} onClick={() => void run(() => dictation.openAppInfo())}>1. Allow in App info</button>
             <button className={`btn${small}`} onClick={() => void run(() => dictation.openAccessibility())}>2. Agree and turn on</button>
           </div>
-          <p className="dict-hint">In App info, tap ⋮ then “Allow restricted settings”. If ⋮ isn't there, do step 2 first, then come back.</p>
+          <p className="dict-hint">In App info, tap ⋮ then “Allow restricted settings”. If ⋮ isn't there, do step 2 first, then come back. In step 2, leave the “shortcut” off.</p>
         </>
       ) : (
         <>
           <div className="actions"><button className={`btn${small} primary`} onClick={() => void run(() => dictation.openAccessibility())}>Agree and turn on</button></div>
-          <p className="dict-hint">Choose “Sutra voice typing” and switch it on.</p>
+          <p className="dict-hint">Choose “Sutra voice typing” and turn on the top switch. Leave its “shortcut” off.</p>
         </>
       ),
     },
@@ -66,6 +66,17 @@ export function DictationSetup({ onChange, one = false }: { onChange: () => void
     !d.mic && {
       id: "mic", icon: <Mic size={24} />, title: "Allow the microphone", text: <>So Sutra can hear you when you tap the bubble.</>,
       body: <div className="actions"><button className={`btn${small} primary`} onClick={() => void askMic()}>Allow microphone</button></div>,
+    },
+    // Last, and not needed to finish: without it many phones stop the bubble after a while.
+    !d.battery && {
+      id: "battery", icon: <BatteryFull size={24} />, title: "Keep it running",
+      text: <>Battery saving can stop Sutra and turn voice typing off. Let it run in the background.</>,
+      body: (
+        <>
+          <div className="actions"><button className={`btn${small} primary`} onClick={() => void run(() => dictation.askBattery())}>Allow</button></div>
+          {onSkipBattery && <button type="button" className="set-disclosure phone-skip" onClick={onSkipBattery}>Skip</button>}
+        </>
+      ),
     },
   ].filter((x) => !!x);
 
@@ -169,10 +180,17 @@ export function DictationSection({ toast }: SectionProps) {
 
   const set = (patch: DictationPatch) => dictation.set(patch).then(setD).catch((e) => toast(friendlyError(e)));
   const ready = d.running && d.hasKey && d.mic;
+  const off = d.running ? null : whyOffText(d.whyOff);
 
   return (
     <>
-      {!ready && <Group label="Set up"><div className="set-row stack"><DictationSetup onChange={refresh} /></div></Group>}
+      {off && <Group><Row title="Voice typing is off" desc={off} /></Group>}
+      {d.shortcut && (
+        <Group><Row title="Turn off the floating Sutra logo" desc="It's Android's shortcut, not the mic. Tapping it turns voice typing off. On Sutra's Accessibility page, turn off “Sutra voice typing shortcut”.">
+          <button className="btn sm" onClick={() => void dictation.openAccessibility().catch((e) => toast(friendlyError(e)))}>Open</button>
+        </Row></Group>
+      )}
+      {(!ready || !d.battery) && <Group label="Set up"><div className="set-row stack"><DictationSetup onChange={refresh} /></div></Group>}
 
       <Group label="The bubble" hint="Tap the bubble to talk, then ✓ to type it or ✕ to cancel. Or hold it, speak, and let go. Drag the bubble to move it, or to the bottom to hide it for 10 minutes.">
         <SwitchRow title="Show the bubble" desc="When a text field and the keyboard are open." checked={d.enabled} onChange={(v) => void set({ enabled: v })} />
@@ -194,9 +212,15 @@ export function DictationSection({ toast }: SectionProps) {
         )}
       </Group>
 
+      <Group label="If it keeps turning off" hint={keepRunningSteps(d.brand)}>
+        <Row title="Let Sutra keep running" desc={d.battery ? "Battery saving is off for Sutra. Your phone may have its own switches too:" : "Your phone may be stopping Sutra to save battery."}>
+          <button className="btn sm" onClick={() => void dictation.openAppInfo().catch((e) => toast(friendlyError(e)))}>App info</button>
+        </Row>
+      </Group>
+
       {d.running && (
-        <Group label="Payments and banking" hint="Many bank and UPI apps stop working while an app from outside the Play Store has Accessibility access.">
-          <SwitchRow title="Turn off in payment apps" desc="The bubble switches itself off when one opens, and a notification takes you back to turn it on." checked={d.offInPayApps} onChange={(v) => void set({ offInPayApps: v })} />
+        <Group label="Payments and banking" hint={d.fromPlay ? "Usually not needed for the Play Store version. Turn it on if a bank or UPI app complains." : "Many bank and UPI apps stop working while an app from outside the Play Store has Accessibility access."}>
+          <SwitchRow title="Turn off in payment apps" desc="The bubble switches itself off when a bank or UPI app opens. You then turn it on again in Android's settings, each time." checked={d.offInPayApps} onChange={(v) => void set({ offInPayApps: v })} />
           <Row title="Turn off now" desc="If a payment app still complains.">
             <button className="btn sm" onClick={() => void dictation.turnOff().then((s) => { setD(s); toast("The bubble is off"); }).catch((e) => toast(friendlyError(e)))}>Turn off</button>
           </Row>
