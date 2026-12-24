@@ -26,16 +26,19 @@ export function nodeSocket(ws: WebSocket): LinkSocket {
 
 export interface LanServer { readonly port: number; close(): Promise<void> }
 
-function listen(port: number, host: string, onSocket: (s: LinkSocket, ws: WebSocket) => void): Promise<WebSocketServer> {
+/** `from`: the remote address (per-source handshake limits). */
+type OnSocket = (s: LinkSocket, ws: WebSocket, from: string) => void;
+
+function listen(port: number, host: string, onSocket: OnSocket): Promise<WebSocketServer> {
   return new Promise((resolve, reject) => {
     const wss = new WebSocketServer({ port, host, maxPayload: LAN_MAX_PAYLOAD, perMessageDeflate: false });
     wss.once("listening", () => { wss.off("error", reject); resolve(wss); });
     wss.once("error", reject);
-    wss.on("connection", (ws) => onSocket(nodeSocket(ws), ws));
+    wss.on("connection", (ws, req) => onSocket(nodeSocket(ws), ws, String(req.socket.remoteAddress ?? "")));
   });
 }
 
-export async function startLanServer(onSocket: (s: LinkSocket, ws: WebSocket) => void, opts: { port?: number; host?: string } = {}): Promise<LanServer> {
+export async function startLanServer(onSocket: OnSocket, opts: { port?: number; host?: string } = {}): Promise<LanServer> {
   const host = opts.host ?? "0.0.0.0";
   let wss: WebSocketServer;
   try {

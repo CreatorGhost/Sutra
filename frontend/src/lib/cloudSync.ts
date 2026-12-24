@@ -27,7 +27,11 @@ const arr = <T = unknown>(v: any): T[] => (Array.isArray(v) ? v : (Array.isArray
 const intIds = (v: any): number[] => arr<number>(v).map((x) => Number(x)).filter((x) => Number.isInteger(x));
 
 export type SyncCounts = Record<string, number>;
-export type SyncResult = { ok: boolean; synced_at: string; counts: SyncCounts };
+/** `skipped: "empty"`: this device had nothing to send, and the server left its copy as it was. The
+ *  server only clears its copy for a payload sent with `full_sync: true`; this client never asks it to
+ *  (deleting the account is how the cloud copy is removed), so an empty or half-loaded local database
+ *  can't wipe it. */
+export type SyncResult = { ok: boolean; synced_at: string; counts: SyncCounts; skipped?: string };
 
 // ---- projection ----
 // Built field-by-field from repo reads (DB rows are never spread) so a new column can't silently leak.
@@ -237,6 +241,7 @@ export async function syncNow(): Promise<SyncResult> {
     throw new Error(detail || `Sync failed (${r.status}).`);
   }
   const result = (await r.json()) as SyncResult;
+  if (result?.skipped) return result; // nothing was sent: "last synced" stays what it was
   const when = result?.synced_at || new Date().toISOString();
   setLastSyncedAt(when);
   return result;

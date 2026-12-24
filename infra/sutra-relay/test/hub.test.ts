@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   RELAY_MAX_PAYLOAD, RELAY_MAX_STREAMS, RELAY_OP, closePayload, encodeRelayFrame, readClosePayload, type RelayOp,
 } from "../../../frontend/src/shared/pairing/relayFrames.ts";
-import { CLOSE, RelayHub, clampCloseReason, sendableCloseCode } from "../src/hub.ts";
+import { CLOSE, HOST_STALE_MS, RelayHub, clampCloseReason, sendableCloseCode } from "../src/hub.ts";
 import { FakeContext, FakeSocket } from "./fakes.ts";
 
 const enc = new TextEncoder();
@@ -40,6 +40,38 @@ describe("phones before a Mac connects", () => {
     hub.acceptPhone(phone);
     expect(ctx.refused).toEqual([{ ws: phone, code: 4004, reason: "mac offline" }]);
     expect(ctx.live).toEqual([]);
+  });
+});
+
+describe("a Mac that went quiet", () => {
+  it("refuses phones with 4004 once the Mac hasn't pinged for a while, and takes them again when it does", () => {
+    let t = 1_000_000;
+    hub = new RelayHub(ctx, undefined, () => t);
+    const host = connectHost();
+    t += HOST_STALE_MS; // exactly at the limit: still live
+    connectPhone(host);
+    t += 1;             // past it: the socket is probably half-open (the Mac slept)
+    const phone = new FakeSocket();
+    const before = host.sent.length;
+    hub.acceptPhone(phone);
+    expect(ctx.refused.at(-1)).toEqual({ ws: phone, code: 4004, reason: "mac offline" });
+    expect(host.sent.length).toBe(before); // no OPEN for a phone it refused
+    fromHost(host, RELAY_OP.PING, 0);      // the Mac is back
+    expect(connectPhone(host).stream).toBeGreaterThan(0);
+  });
+
+  it("keeps the last ping across a wake from hibernation", () => {
+    let t = 5_000;
+    hub = new RelayHub(ctx, undefined, () => t);
+    const host = connectHost();
+    t += 30_000;
+    fromHost(host, RELAY_OP.PING, 0);
+    t += HOST_STALE_MS - 1;
+    hub = new RelayHub(ctx, ctx.stored, () => t); // evicted and woken: only attachments survive
+    connectPhone(host);
+    t += 2;
+    hub.acceptPhone(new FakeSocket());
+    expect(ctx.refused.at(-1)).toMatchObject({ code: 4004 });
   });
 });
 

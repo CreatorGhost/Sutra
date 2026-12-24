@@ -106,3 +106,58 @@ export function blobToVec(b: string | Uint8Array | ArrayBuffer | null | undefine
   if (buf.byteLength % 4 !== 0) { console.warn("blobToVec: misaligned buffer", buf.byteLength); return new Float32Array(0); }
   return new Float32Array(buf);
 }
+
+/** Filler words a search or a question match should ignore (shared by chat's questionWords and search). */
+export const STOPWORDS = new Set("the and for are was were what who whom whose when where which why how did does do about with from that this these those have has had you your our they them their there then than into onto over said say says tell told any all can could would should will just also like something anything about on in of to a an is it me my i we us he she his her".split(" "));
+
+/** Above this a transcript is too long to send in one request: it's shortened with a visible marker
+ *  instead of failing with a generic engine error. */
+export const PROMPT_TRANSCRIPT_CAP = 150_000;
+const LINE_CAP = 800;
+
+/** PURE: fit transcript lines into `maxChars`. First each overlong line is shortened ("…"), then, if it
+ *  still doesn't fit, the middle is left out with a marker saying how many lines (decisions and next
+ *  steps cluster at the end, so the end keeps 40%). `omittedLines` > 0 means the result is incomplete. */
+export function fitTranscript(lines: string[], maxChars = PROMPT_TRANSCRIPT_CAP): { text: string; omittedLines: number; shortened: boolean } {
+  const total = (xs: string[]) => xs.reduce((n, l) => n + l.length + 1, 0);
+  if (total(lines) <= maxChars) return { text: lines.join("\n"), omittedLines: 0, shortened: false };
+  const short = lines.map((l) => (l.length > LINE_CAP ? `${l.slice(0, LINE_CAP)}…` : l));
+  if (total(short) <= maxChars) return { text: short.join("\n"), omittedLines: 0, shortened: true };
+  const head: string[] = [], tail: string[] = [];
+  let used = 0, i = 0, j = short.length - 1;
+  const headBudget = Math.floor(maxChars * 0.6) - 120, tailBudget = maxChars - 120;
+  while (i <= j && used + short[i].length + 1 <= headBudget) { used += short[i].length + 1; head.push(short[i++]); }
+  while (j >= i && used + short[j].length + 1 <= tailBudget) { used += short[j].length + 1; tail.unshift(short[j--]); }
+  const omitted = j - i + 1;
+  return { text: [...head, `[… ${omitted} lines from the middle of the meeting left out: the transcript is too long for one request …]`, ...tail].join("\n"), omittedLines: omitted, shortened: true };
+}
+
+/** PURE: a long transcript cut down for ONE question: the lines that use the question's words (most
+ *  matching first) with `around` lines either side, plus the start and the end, in order, with "[…]" where
+ *  lines were left out. Falls back to fitTranscript when nothing matches. */
+export function focusTranscript(lines: string[], words: string[], maxChars: number, around = 2): { text: string; omittedLines: number } {
+  const size = (k: number) => lines[k].length + 1;
+  if (lines.reduce((n, _l, k) => n + size(k), 0) <= maxChars) return { text: lines.join("\n"), omittedLines: 0 };
+  const ws = words.map((w) => w.toLowerCase()).filter((w) => w.length >= 3);
+  const score = lines.map((l) => { const s = l.toLowerCase(); return ws.filter((w) => s.includes(w)).length; });
+  if (!score.some((n) => n > 0)) { const f = fitTranscript(lines, maxChars); return { text: f.text, omittedLines: f.omittedLines }; }
+  const keep = new Set<number>();
+  let used = 0;
+  const add = (k: number) => { if (k < 0 || k >= lines.length || keep.has(k) || used + size(k) > maxChars * 0.95) return false; keep.add(k); used += size(k); return true; };
+  // The opening and the close (who's here, what was decided) — a tenth of the room each.
+  for (let k = 0; k < lines.length && used < maxChars * 0.1; k++) add(k);
+  for (let k = lines.length - 1, t = 0; k >= 0 && t < maxChars * 0.1; k--) { if (add(k)) t += size(k); }
+  const order = score.map((n, k) => [n, k] as const).filter(([n]) => n > 0).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  for (const [, k] of order) for (let d = -around; d <= around; d++) add(k + d);
+  const out: string[] = [];
+  let gap = 0;
+  for (let k = 0; k < lines.length; k++) {
+    if (keep.has(k)) { if (gap) out.push(`[… ${gap} lines …]`); gap = 0; out.push(lines[k]); }
+    else gap++;
+  }
+  if (gap) out.push(`[… ${gap} lines …]`);
+  return { text: out.join("\n"), omittedLines: lines.length - keep.size };
+}
+
+/** Words in a text (any script). */
+export const wordCount = (s: string) => (String(s ?? "").match(/[\p{L}\p{N}]+/gu) ?? []).length;

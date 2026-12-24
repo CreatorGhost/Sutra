@@ -1,11 +1,12 @@
 // AI engine settings: which of the user's own agent CLIs writes summaries, notes, minutes, clean-ups,
 // translations and answers. Detection (installed / signed in / models) comes from the main process.
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, RotateCw, SlidersHorizontal } from "lucide-react";
+import { Check, ChevronDown, Cloud, Copy, RotateCw, SlidersHorizontal } from "lucide-react";
 import { api } from "../local/sutra";
 import { desktop, type AgentStatus } from "../desktop/bridge";
 import { AGENTS, AGENT_IDS, agentReady, autoEngine, type AgentId } from "../shared/agentProtocol";
 import { engineChoice } from "../providers";
+import { AI_ENGINE_EVENT, type EngineUse } from "../providers/agentProvider";
 import { EngineLogo } from "./engineLogos";
 import { carryContext, engineOptions, listedModel, modelContext } from "./modelPicker";
 import { withContext, type ContextOption } from "../shared/engineProbes";
@@ -33,6 +34,15 @@ export function EngineSettings({ settings, onChange, variant = "settings", onSta
   const [enabled, setEnabled] = useState<AgentId[] | null | undefined>(undefined);
   const [choosing, setChoosingState] = useState(false);
   const setChoosing = (v: boolean) => { setChoosingState(v); onChoosing?.(v); };
+  // The last time another engine stood in for the chosen one ("Written with Codex — Claude Code was out of quota").
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    const on = (e: Event) => { const u = (e as CustomEvent<EngineUse>).detail; setNotice(u?.notice ?? null); };
+    window.addEventListener(AI_ENGINE_EVENT, on);
+    return () => window.removeEventListener(AI_ENGINE_EVENT, on);
+  }, []);
+  // A new engine or model: give engines that failed a moment ago another chance.
+  const change = (patch: Record<string, unknown>) => { void desktop?.ai.forget?.().catch(() => {}); return onChange(patch); };
 
   const load = async (refresh: boolean) => {
     if (!desktop) return;
@@ -85,7 +95,7 @@ export function EngineSettings({ settings, onChange, variant = "settings", onSta
   return (
     <div className="intel">
       <div className="eng-head">
-        <div className="set-label">{variant === "setup" ? "On this computer" : "Notes & questions"}</div>
+        <div className="set-label">{variant === "setup" ? "AI apps on this computer" : "Notes, answers and clean-ups"}</div>
         <div className="eng-head-actions">
           <button className="eng-refresh" onClick={() => setChoosing(true)}><SlidersHorizontal size={13} /> Choose AIs</button>
           <button className="eng-refresh" onClick={() => void load(true)} disabled={busy} aria-label="Check again">
@@ -97,8 +107,8 @@ export function EngineSettings({ settings, onChange, variant = "settings", onSta
         {rows.map((st) => (
           <EngineRow key={st.id} st={agents ? st : null} id={st.id} active={active === st.id}
             model={String(settings[`ai_model_${st.id}`] ?? "")}
-            onPick={() => void onChange({ ai_engine: st.id })}
-            onModel={(m) => void onChange({ [`ai_model_${st.id}`]: m })} />
+            onPick={() => void change({ ai_engine: st.id })}
+            onModel={(m) => void change({ [`ai_model_${st.id}`]: m })} onRecheck={() => void load(true)} busy={busy} />
         ))}
       </div>
       {agents && !auto && choice.ai === "auto" ? (
@@ -109,6 +119,7 @@ export function EngineSettings({ settings, onChange, variant = "settings", onSta
           Runs with your own {activeInfo.label} sign-in, tools off, in an empty folder. Nothing goes through Sutra's servers. Search uses keywords.
         </p>
       ) : null}
+      {notice && <p className="eng-foot">Last answer: {notice}.</p>}
     </div>
   );
 }
@@ -147,38 +158,46 @@ function EngineChooser({ initial, variant, onSave, onCancel, onSkip }: {
   );
 }
 
-function EngineRow({ st, id, active, model, onPick, onModel }: {
+function EngineRow({ st, id, active, model, onPick, onModel, onRecheck, busy }: {
   st: AgentStatus | null; id: AgentId; active: boolean; model: string; onPick: () => void; onModel: (m: string) => void;
+  onRecheck: () => void; busy: boolean;
 }) {
   const info = AGENTS[id];
   const copy = (t: string) => void api.copyText(t);
-  // Install commands stay folded: most people use one or two of these, the rest is noise.
-  const [showInstall, setShowInstall] = useState(false);
   const ready = !!st && agentReady(st);
   const state = !st ? "checking" : ready ? "ready" : st.installed ? "signin" : "missing";
+  const paused = st?.unavailable && ready
+    ? `${{ quota: "Out of quota", signed_out: "Sign-in failed", timeout: "Timed out" }[st.unavailable.why as string] ?? "Failed"} — skipped until ${new Date(st.unavailable.until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+    : null;
   const status = {
     checking: "Checking…",
-    ready: [st?.signedIn ? "Ready" : "Installed", st?.account, st?.version].filter(Boolean).join(" · "),
+    ready: paused ?? [st?.signedIn ? "Ready" : "Installed", st?.account, st?.version].filter(Boolean).join(" · "),
     signin: ["Sign in needed", st?.version].filter(Boolean).join(" · "),
     missing: "Not installed",
   }[state];
 
   return (
     <div className={`set-row engine${active ? " active" : ""}`}>
-      <button className="radio" aria-pressed={active} aria-label={`Use ${info.label}`} disabled={!st?.installed} onClick={onPick}>
+      <button className="radio" aria-pressed={active} aria-label={`Use ${info.label}`} disabled={!ready} onClick={onPick}>
         {active ? <Check size={13} strokeWidth={3} /> : null}
       </button>
       <span className="eng-glyph" aria-hidden="true"><EngineLogo id={id} size={17} /></span>
       <div className="grow">
-        <div className="t">{info.label}{info.vendor !== info.label && <span className="eng-vendor">{info.vendor}</span>}</div>
+        <div className="t">{info.label}<span className="kchip where-chip cloud" title={`${info.label} sends the transcript to ${info.vendor} to write notes`}><Cloud size={11} aria-hidden /> Sent to {info.vendor}</span></div>
         <div className="d eng-status">
           <i className={`eng-dot ${state}`} />{status}
-          {state === "missing" && (
-            <button className="eng-link" aria-expanded={showInstall} onClick={() => setShowInstall((v) => !v)}>{showInstall ? "Hide" : "How to install"}</button>
-          )}
         </div>
-        {st && state === "missing" && showInstall && <Cmd text={st.install} label="install" onCopy={copy} />}
-        {st && state === "signin" && <Cmd text={st.signIn} label="sign-in" onCopy={copy} />}
+        {/* Usable only once installed and signed in: until then, the steps to get there (copy-only — Sutra
+            never runs an installer or a sign-in itself, and never sees a token). */}
+        {st && (state === "missing" || state === "signin") && (
+          <div className="eng-steps">
+            <div className="d">1. Install{state === "signin" ? " — done" : ""}<a className="eng-link" href={info.docs} target="_blank" rel="noreferrer">Docs</a></div>
+            {state === "missing" && <Cmd text={st.install} label="install" onCopy={copy} />}
+            <div className="d">2. Sign in with {info.label}'s own login, in a terminal</div>
+            <Cmd text={st.signIn} label="sign-in" onCopy={copy} />
+            <div className="d">3. <button className="eng-link" onClick={onRecheck} disabled={busy}>{busy ? "Checking…" : "Check again"}</button></div>
+          </div>
+        )}
         {st && active && st.installed && (
           <div className="model-input">Model <ModelSelect key={id} st={st} model={model} onModel={onModel} /></div>
         )}

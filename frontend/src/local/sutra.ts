@@ -16,10 +16,13 @@ import * as refinementSvc from "./refinement";
 import * as recapSvc from "./recap";
 import * as foldersSvc from "./projectFolders";
 import * as visualSvc from "./visual";
+import * as liveRepo from "./liveAssistRepo";
+import * as liveProjects from "./liveAssistProjects";
 import { desktop } from "../desktop/bridge";
 import * as repo from "./repo";
 import { searchMemories } from "./search";
 import * as training from "./training";
+import { prioritized } from "./priority";
 
 async function currentMode(): Promise<Mode> {
   return (String((await repo.getSettings())["mode"] ?? "hybrid") as Mode);
@@ -39,13 +42,34 @@ export const api = {
     return next;
   },
 
-  createSession: (device?: string, kind?: repo.SessionKind, sourceApp?: string | null) => repo.createSession(device, kind, sourceApp),
+  /** `project`: picked before recording (id, null = no project); undefined = Auto. */
+  createSession: (device?: string, kind?: repo.SessionKind, sourceApp?: string | null, project?: number | null) => repo.createSession(device, kind, sourceApp, project),
+  /** Change a recording's project, also mid-recording (id, null = no project, undefined = Auto). Meetings
+   *  it already produced follow, as a user choice. */
+  setSessionProject: async (sid: number, project: number | null | undefined) => {
+    await repo.setSessionProject(sid, project);
+    if (project === undefined) return;
+    for (const cid of await repo.sessionConversationIds(sid).catch(() => [] as number[])) await peopleSvc.setProjectForConversation(cid, project);
+  },
+  sessionProject: (sid: number) => repo.sessionProjectChoice(sid),
+  /** The project a new recording defaults to (matching the detected meeting, else the one used lately). */
+  defaultProject: (hint?: { app?: string | null; service?: string | null; title?: string | null; key?: string | null } | null) =>
+    liveProjects.defaultProjectChoice(hint),
+  /** Live assist's "Asked to you" cards of a meeting (by conversation id), or of a recording (kind "session"). */
+  liveQuestions: (id: number, kind: "conversation" | "session" = "conversation") =>
+    kind === "session" ? liveRepo.sessionLiveQuestions(id) : liveRepo.conversationLiveQuestions(id),
+  dismissLiveQuestion: (id: number, dismissed = true) => liveRepo.setLiveQuestionDismissed(id, dismissed),
   listSessions: () => repo.listSessions(),
   closeSession: async (sid: number) => { await repo.closeSession(sid); return { session_id: sid, status: "closed" }; },
   processSession: async (sid: number, projectId?: number | null) => extractSvc.processSession(sid, await provider(), projectId),
   /** Recover any recording that was transcribed but never fully processed (app killed / proxy down /
    *  prior crash). Safe to call on launch. Hybrid only — no-ops cleanly on-device. */
   reprocessIncomplete: async () => extractSvc.reprocessIncomplete(await provider()),
+  /** Conversations whose notes failed, newest first: { id, session_id, title, started_at, created_at, status,
+   *  fail_reason, fail_count, last_attempt_at }. */
+  failedConversations: () => repo.failedConversations(),
+  /** Retry every failed conversation now (no back-off): { attempted, recovered, failed, lastError }. */
+  retryAllFailed: async () => extractSvc.retryAllFailed(await provider()),
   sessionTurns: (sid: number) => repo.sessionTurns(sid),
   ingestWindow: async (sid: number, blob: Blob, index: number, filename?: string, windowStartMs?: number, channelOpts?: boolean | ingestSvc.IngestChannelOpts) =>
     ingestSvc.ingestWindow(sid, blob, index, await provider(), filename, windowStartMs, channelOpts),
@@ -57,7 +81,9 @@ export const api = {
   relabel: (sid: number, label: string, body: any) => peopleSvc.relabelSpeaker(sid, label, body),
   deletePerson: async (pid: number) => { await repo.deletePerson(pid); return { deleted: pid }; },
 
-  listConversations: () => repo.listConversations(),
+  listConversations: (opts?: { limit?: number; offset?: number }) => repo.listConversations(opts),
+  /** The newest `n` conversations (the sidebar / home list without loading every row). */
+  recentConversations: (n = 20) => repo.listConversations({ limit: n }),
   conversation: (cid: number) => repo.conversationDetail(cid),
   deleteConversation: async (cid: number) => {
     // Its recording (screenshots + audio) and kept screenshots go with it.
@@ -65,6 +91,11 @@ export const api = {
     if (desktop?.media) {
       if (sid != null) await desktop.media.deleteSession(sid).catch(() => {});
       await desktop.media.deleteKept(cid).catch(() => {});
+    }
+    // Audio still waiting to be transcribed for it goes too (not while that recording is running).
+    if (sid != null && desktop?.spool) {
+      const { dropPendingForSession } = await import("../capture/pendingAudio");
+      await dropPendingForSession(sid).catch(() => {});
     }
     await repo.deleteConversation(cid);
   },
@@ -98,14 +129,14 @@ export const api = {
     await repo.setMeetingVisual(cid, { session_id: sid, error: "Screenshots left out." });
     await repo.clearMeetingImages(cid);
     await desktop?.media?.deleteKept(cid).catch(() => {});
-    await extractSvc.extractConversation(cid, await provider(), []);
+    await extractSvc.extractConversation(cid, prioritized(await provider(), "interactive"), []);
   },
   /** Look at the recording's screenshots again (e.g. after switching to an engine that can see), then
    *  rewrite the notes with what was on screen. */
   relookAtScreen: async (cid: number) => {
     const sid = await repo.sessionForConversation(cid);
     if (sid == null) throw new Error("This meeting has no recording.");
-    const p = await provider();
+    const p = prioritized(await provider(), "interactive");
     const facts = await visualSvc.visualPass(cid, sid, p);
     await extractSvc.extractConversation(cid, p, facts);
   },
@@ -146,15 +177,21 @@ export const api = {
       return { ok };
     } catch { return { ok: false }; }
   },
-  reprocessConversation: async (cid: number) => extractSvc.extractConversation(cid, await provider()),
+  /** Re-write one meeting's notes (the Retry button): a failure is recorded on it and rethrown. */
+  reprocessConversation: async (cid: number) => extractSvc.retryConversation(cid, await provider()),
 
   // Meeting notes (Brief comes with the extraction; Detailed is generated on demand and cached).
   detailedNotes: async (cid: number, force = false) => notesSvc.detailedNotes(cid, await provider(), force),
+  /** Read-only: the topic-by-topic notes if they were already written (never calls the AI). */
+  cachedDetailedNotes: async (cid: number): Promise<notesSvc.DetailedNotes | null> => {
+    const c = (await repo.getNotes(cid, "detailed")) as any;
+    return c && Array.isArray(c.topics) ? (c as notesSvc.DetailedNotes) : null;
+  },
   askMeeting: async (cid: number, question: string, history: { q: string; a: string }[] = []) =>
     notesSvc.askMeeting(cid, question, await provider(), history),
   // A meeting's chat, saved with it; answers can be added to the meeting's notes.
   meetingChat: (cid: number) => repo.listMeetingChat(cid),
-  chatMeeting: async (cid: number, question: string) => notesSvc.chatMeeting(cid, question, await provider()),
+  chatMeeting: async (cid: number, question: string, onDelta?: (textSoFar: string) => void) => notesSvc.chatMeeting(cid, question, await provider(), onDelta),
   setChatPinned: (id: number, pinned: boolean) => repo.setMeetingChatPinned(id, pinned),
   updateChatMessage: (id: number, content: string) => repo.updateMeetingChat(id, content),
   deleteChatMessage: (id: number) => repo.deleteMeetingChat(id),
@@ -198,6 +235,9 @@ export const api = {
   entities: () => q("SELECT id,type,canonical_name,importance,mention_count,first_seen,last_seen FROM entities ORDER BY mention_count DESC, importance DESC LIMIT 300"),
 
   search: async (qstr: string, topN?: number) => ({ query: qstr, results: await searchMemories(qstr, await provider(), topN) }),
+  /** Read-only, on-device: transcript lines that contain any of `words` (lowercase), best matches first —
+   *  so the meeting list can find what was said, not only what the notes say. */
+  searchTranscripts: (words: string[], limit = 60) => repo.searchTurns(words, null, limit),
   chat: async (message: string, history: any[] = [], projectId: number | null = null, opts?: Parameters<typeof chatSvc.chat>[4]) =>
     chatSvc.chat(message, await provider(), history, projectId, opts),
 
@@ -207,8 +247,9 @@ export const api = {
     const a = (await q("SELECT * FROM action_items WHERE id=?", [id]))[0] as any;
     if (!a) throw new Error("action item not found");
     const schema = { name: "draft", strict: true, schema: { type: "object", properties: { draft: { type: "string" } }, required: ["draft"], additionalProperties: false } };
-    const out = await (await provider()).chat(schema, "Write a short, polite email draft to accomplish this action item. Output only the email body.", `Action item: ${a.text}\nOwner: ${a.owner}\nDue: ${a.due}`);
-    await q("UPDATE action_items SET generated_draft=? WHERE id=?", [out.draft ?? "", id]);
+    const out = await prioritized(await provider(), "interactive").chat(schema, "Write a short, polite email draft to accomplish this action item. Output only the email body.", `Action item: ${a.text}\nOwner: ${a.owner}\nDue: ${a.due}`);
+    await run("UPDATE action_items SET generated_draft=? WHERE id=?", [out.draft ?? "", id]);
+    await persist();
     return { id, draft: out.draft ?? "" };
   },
 

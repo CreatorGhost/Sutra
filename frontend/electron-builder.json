@@ -17,7 +17,29 @@
     "**/node_modules/sherpa-onnx-{darwin,win,linux}-*/**/*"
   ],
   "win": {
-    "target": "nsis"
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "build/tray",
+        "to": "tray",
+        "filter": [
+          "tray.ico"
+        ]
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": true,
+    "perMachine": false,
+    "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
+    "deleteAppDataOnUninstall": false
   },
   "afterPack": "scripts/adhoc-sign.cjs",
   "mac": {
@@ -27,9 +49,19 @@
     "hardenedRuntime": true,
     "entitlements": "build/entitlements.adhoc.plist",
     "entitlementsInherit": "build/entitlements.adhoc.plist",
+    "extraResources": [
+      {
+        "from": "electron/native",
+        "to": "native",
+        "filter": [
+          "micwatch",
+          "micwatch.swift"
+        ]
+      }
+    ],
     "extendInfo": {
-      "NSMicrophoneUsageDescription": "Sutra records your side of the meeting so it can write your notes. Audio is never stored.",
-      "NSAudioCaptureUsageDescription": "Sutra captures the meeting's audio so it can transcribe the other participants. Audio is never stored.",
+      "NSMicrophoneUsageDescription": "Sutra listens to your microphone to transcribe your meetings. Audio is kept encrypted on this computer only until it's transcribed, then deleted.",
+      "NSAudioCaptureUsageDescription": "Sutra captures the meeting's audio so it can transcribe the other participants. Audio is kept encrypted on this computer only until it's transcribed, then deleted.",
       "NSAppleEventsUsageDescription": "Sutra checks your browser's open tabs for a meeting (Google Meet, Zoom, Teams) so it can offer to record, and adds action items and events to Reminders and Calendar when you ask. It only reads tab addresses.",
       "LSUIElement": false
     }
@@ -44,14 +76,6 @@
     "repo": "Sutra"
   },
   "extraResources": [
-    {
-      "from": "electron/native",
-      "to": "native",
-      "filter": [
-        "micwatch",
-        "micwatch.swift"
-      ]
-    },
     {
       "from": "../mcp-server/dist",
       "to": "mcp-server",

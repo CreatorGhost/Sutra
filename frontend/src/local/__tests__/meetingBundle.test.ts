@@ -18,7 +18,7 @@ function makeDb() {
 const phoneDb = makeDb();
 const macDb = makeDb();
 let db = phoneDb;
-vi.mock("../db", () => ({ q: (s: string, p?: any[]) => db.q(s, p), run: (s: string, p?: any[]) => db.run(s, p), exec: (s: string) => db.exec(s), persist: async () => {} }));
+vi.mock("../db", () => ({ q: (s: string, p?: any[]) => db.q(s, p), run: (s: string, p?: any[]) => db.run(s, p), exec: (s: string) => db.exec(s), batch: (st: any[]) => db.batch(st), persist: async () => {} }));
 
 let repo: typeof import("../repo");
 let graph: typeof import("../graph");

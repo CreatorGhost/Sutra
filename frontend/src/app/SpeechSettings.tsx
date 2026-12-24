@@ -16,7 +16,14 @@ const Dots = ({ n, label }: { n: number; label: string }) => (
   </span>
 );
 
-const GROUP_TITLE = { recommended: "Recommended for this computer", hindi: "Hindi & Hinglish", english: "English only", advanced: "Advanced", "whisper-cpp": "whisper.cpp" } as const;
+/** A model's behaviour in one word, shown above its name: Fast, Thorough or Balanced. */
+export function speechBehaviour(m: Pick<SpeechModel, "speed" | "accuracy">): "Fast" | "Thorough" | "Balanced" {
+  if (m.speed - m.accuracy >= 1) return "Fast";
+  if (m.accuracy - m.speed >= 1) return "Thorough";
+  return "Balanced";
+}
+
+const GROUP_TITLE ={ recommended: "Recommended for this computer", hindi: "Hindi & Hinglish", english: "English only", advanced: "Advanced", "whisper-cpp": "whisper.cpp" } as const;
 /** Groups folded behind "More models" (shown anyway when the active model lives there). */
 const EXTRA = new Set(["advanced", "whisper-cpp"]);
 
@@ -78,6 +85,7 @@ export function SpeechSettings({ settings, onChange }: { settings: Record<string
         <button className="radio" aria-label={`Use ${m.label}`} aria-pressed={on} disabled={!has}
           onClick={() => void onChange({ stt_model: m.id })}>{on ? <Check size={13} strokeWidth={3} /> : null}</button>
         <div className="grow">
+          <div className="speech-behaviour">{speechBehaviour(m)}{has ? " · Downloaded" : ""}</div>
           <div className="t">
             {m.label}
             {!m.hindi && <span className="badge dim">{m.languages === "English" ? "English only" : "No Hindi"}</span>}
@@ -93,13 +101,13 @@ export function SpeechSettings({ settings, onChange }: { settings: Record<string
             <>
               <div className="bar"><i style={{ width: `${dl.phase === "extract" ? 100 : pct}%` }} /></div>
               <div className="speech-phase">
-                {dl.phase === "extract" ? "Unpacking…" : dl.item === SPEAKER_PACK_ID && m.id !== SPEAKER_PACK_ID ? "Getting speaker separation first…" : `${mb(dl.received / 1048576)} of ${mb(dl.total / 1048576)}`}
+                {dl.phase === "extract" ? "Unpacking…" : dl.item === SPEAKER_PACK_ID && m.id !== SPEAKER_PACK_ID ? "Getting speaker separation first…" : `${mb(dl.received / 1048576)} of ${mb(dl.total / 1048576)} · ${Math.round(pct)}%`}
               </div>
             </>
           )}
         </div>
         {dl ? (
-          <button className="btn" onClick={() => void desktop!.stt.cancel()} aria-label="Cancel download"><X size={14} /> {dl.phase === "extract" ? "…" : `${Math.round(pct)}%`}</button>
+          <button className="btn sm" onClick={() => void desktop!.stt.cancel()} aria-label={`Cancel downloading ${m.label}`} disabled={dl.phase === "extract"}><X size={13} /> Cancel</button>
         ) : has ? (
           <button className="icon-btn sm ghost" onClick={() => void remove(m.id)} aria-label={`Delete ${m.label}`} title="Delete model"><Trash2 size={15} /></button>
         ) : (
@@ -115,10 +123,10 @@ export function SpeechSettings({ settings, onChange }: { settings: Record<string
 
   return (
     <div className="intel speech">
-      <div className="set-label">Transcription</div>
       <p className="speech-hint">
         Runs on this computer — audio never leaves it.
         {st && <> Recommended for your {hardwareLabel(st.hardware)}.</>}
+        {st && <span className="speech-storage"> {st.diskMB > 0 ? `Models use ${mb(st.diskMB)} of disk.` : "Nothing downloaded yet."}</span>}
       </p>
 
       {st && !st.runtime.ok && (

@@ -64,7 +64,7 @@ export function QrScanner({ onCode, onClose }: { onCode: (text: string) => void;
           const text = await detect(v).catch(() => null);
           if (!alive) return;
           if (text && text.includes(PAIR_LINK_PREFIX)) { done.current(text); return; }
-          if (text) setHint("That isn't a Sutra pairing code — scan the one in Settings → Phones on your Mac.");
+          if (text) setHint("That isn't a Sutra pairing code — scan the one in Settings → Phones on your computer.");
           timer = setTimeout(() => void tick(), 180);
         };
         void tick();
@@ -85,7 +85,7 @@ export function QrScanner({ onCode, onClose }: { onCode: (text: string) => void;
       <video ref={video} className="qr-video" playsInline muted />
       <div className="qr-frame" aria-hidden="true" />
       <button className="icon-btn qr-close" onClick={onClose} aria-label="Close"><X size={20} /></button>
-      <p className="qr-text">{error ?? hint ?? "Point your camera at the code on your Mac — Settings → Phones."}</p>
+      <p className="qr-text">{error ?? hint ?? "Point your camera at the code on your computer — Settings → Phones."}</p>
     </div>,
     document.body,
   );

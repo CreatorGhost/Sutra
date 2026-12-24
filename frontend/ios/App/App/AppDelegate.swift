@@ -9,7 +9,26 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         configureAudioSession()
+        observeAudioInterruptions()
         return true
+    }
+
+    /// A phone call (or Siri, or an alarm) interrupts the audio session and iOS deactivates it; it isn't
+    /// reactivated on its own afterwards, so the WebView's mic track stays silent. Reactivate it when the
+    /// interruption ends. The JS side notices the track muting/unmuting (lib/capture.ts) and reports it.
+    /// NOTE: not build-verified here; if the WebView still needs a nudge, a small plugin could forward
+    /// these notifications to JS.
+    private func observeAudioInterruptions() {
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+                                               object: AVAudioSession.sharedInstance(), queue: .main) { note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw), type == .ended else { return }
+            do {
+                try AVAudioSession.sharedInstance().setActive(true)
+            } catch {
+                NSLog("Sutra: couldn't reactivate the audio session after an interruption: \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Background-capture parity with Android's foreground mic service. With `UIBackgroundModes=audio`

@@ -183,7 +183,9 @@ export function citeFacts(facts: string[], shots: LabelledFrame[], idByName: Map
 
 /** Look at the recording's screenshots for this meeting. Returns the screen facts (also saved), or null
  *  when there's nothing to look at. Never throws: a failure is recorded and the notes go on without it. */
-export async function visualPass(cid: number, sessionId: number, provider: Provider): Promise<string[] | null> {
+/** `cancel.cancelled`: the caller stopped waiting (extraction's time cap) — a late answer then changes
+ *  nothing (no names, no kept screenshots, no saved facts) and the pass returns null. */
+export async function visualPass(cid: number, sessionId: number, provider: Provider, cancel?: { cancelled: boolean }): Promise<string[] | null> {
   const media = desktop?.media;
   if (!media) return null;
   const frames: Frame[] = await media.frames(sessionId).catch(() => []);
@@ -205,6 +207,7 @@ export async function visualPass(cid: number, sessionId: number, provider: Provi
     const out = await provider.extract(VISUAL_SCHEMA, VISUAL_SYSTEM, user, {
       images: { session: sessionId, frames: shots.map((s) => ({ name: s.name, label: s.label })) },
     });
+    if (cancel?.cancelled) return null;
     const { facts, keep, rejected, speakers } = parseVisual(out, shots);
     await nameFromScreen(sessionId, turns, speakers);
     await repo.clearMeetingImages(cid);
@@ -219,6 +222,7 @@ export async function visualPass(cid: number, sessionId: number, provider: Provi
     await record({ facts: cited, frames_seen: shots.length, error: null });
     return cited;
   } catch (e: any) {
+    if (cancel?.cancelled) return null;
     await record({ error: `Couldn't look at the screenshots: ${String(e?.message ?? e).slice(0, 300)}` });
     return null;
   }

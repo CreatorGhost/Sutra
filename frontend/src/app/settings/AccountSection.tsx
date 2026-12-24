@@ -56,7 +56,11 @@ export function AccountSection({ settings, put, toast }: SectionProps) {
   };
   const doSync = async () => {
     setSyncing(true);
-    try { const r = await syncNow(); setLastSync(r.synced_at || new Date().toISOString()); toast("Memory synced"); }
+    try {
+      const r = await syncNow();
+      if (r.skipped) toast("Nothing on this device to sync yet — your cloud copy wasn't changed");
+      else { setLastSync(r.synced_at || new Date().toISOString()); toast("Memory synced"); }
+    }
     catch (e) { const m = friendlyError(e); if (/session expired/i.test(m)) expired(); toast(m); }
     finally { setSyncing(false); }
   };

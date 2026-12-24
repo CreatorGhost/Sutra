@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HandshakeFailed, type LinkSocket } from "../../shared/pairing/link";
 import type { Route } from "../../shared/pairing/protocol";
-import { backoffDelay, ConnectionSupervisor, MAC_NOT_REACHABLE, MAC_REMOVED, type SupervisorDeps } from "../connection";
+import { backoffDelay, BACKOFF_URGENT_CAP_MS, ConnectionSupervisor, INFO_RETRY_MS, MAC_NOT_REACHABLE, MAC_REMOVED, type SupervisorDeps } from "../connection";
 import type { Pairing } from "../model";
-import { dialRoutes, MAC_UNREACHABLE, type OpenSocket } from "../routes";
+import { DialFailed, DIAL_MESSAGES, dialRoutes, MAC_UNREACHABLE, OpenFailed, type OpenSocket } from "../routes";
 
 const lan1: Route = { kind: "lan", url: "ws://192.168.1.4:47321" };
 const lan2: Route = { kind: "lan", url: "ws://10.0.0.7:47321" };
@@ -63,9 +63,52 @@ describe("route selection", () => {
 
   it("says plainly when nothing answers", async () => {
     const net = fakeOpen({});
-    const err = await dialRoutes([lan1, relay], async () => "x", net.open).catch((e) => e);
+    const err = await dialRoutes([lan1, lan2], async () => "x", net.open).catch((e) => e);
     expect(err).toBeInstanceOf(HandshakeFailed);
     expect(err.message).toBe(MAC_UNREACHABLE);
+  });
+
+  it("says which part is missing: the relay, or the computer behind it", async () => {
+    const noRelay = await dialRoutes([lan1, relay], async () => "x", fakeOpen({}).open).catch((e) => e);
+    expect(noRelay).toBeInstanceOf(HandshakeFailed); // older callers still see a handshake failure
+    expect(noRelay).toMatchObject({ reason: "relay_unreachable", message: DIAL_MESSAGES.relay_unreachable });
+
+    // The relay answers, then closes with 4004: the computer isn't connected to it.
+    const asleep: OpenSocket = async () => fakeSocket(relay.url, []);
+    const offline = await dialRoutes([relay], async () => { throw new HandshakeFailed("closed", "closed", 4004); }, asleep).catch((e) => e);
+    expect(offline).toMatchObject({ reason: "computer_offline" });
+    const busy = await dialRoutes([relay], async () => { throw new HandshakeFailed("closed", "closed", 4029); }, asleep).catch((e) => e);
+    expect(busy).toMatchObject({ reason: "busy" });
+    // A refusal before the socket opened carries its close code too.
+    const refused: OpenSocket = async () => { throw new OpenFailed(4004); };
+    expect(await dialRoutes([relay], async () => "x", refused).catch((e) => e)).toMatchObject({ reason: "computer_offline" });
+  });
+
+  it("races the relay against the LAN when asked, and closes the loser", async () => {
+    // LAN opens only after 200 ms; the relay starts after a 20 ms head start and wins.
+    const net = fakeOpen({ [lan1.url]: 200, [relay.url]: 1 });
+    const r = await dialRoutes([lan1, relay], async (_s, route) => route.url, net.open, { relayHeadStartMs: 20 });
+    expect(r.route).toBe(relay);
+    await new Promise((res) => setTimeout(res, 250));
+    expect(net.closed).toEqual([lan1.url]); // opened late: hung up without a handshake
+
+    // A LAN handshake already under way when the relay wins finishes, and its result is discarded.
+    const slow = fakeOpen({ [lan1.url]: 5, [relay.url]: 1 });
+    const discarded: string[] = [];
+    const r1 = await dialRoutes([lan1, relay], async (_s, route) => {
+      if (route.kind === "lan") await new Promise((res) => setTimeout(res, 100));
+      return route.url;
+    }, slow.open, { relayHeadStartMs: 20, discard: (x) => discarded.push(x as string) });
+    expect(r1.route).toBe(relay);
+    await new Promise((res) => setTimeout(res, 150));
+    expect(discarded).toEqual([lan1.url]);
+
+    // On the same Wi-Fi the LAN answers within the head start and the relay is never dialled.
+    const fast = fakeOpen({ [lan1.url]: 1, [relay.url]: 1 });
+    const r2 = await dialRoutes([lan1, relay], async (_s, route) => route.url, fast.open, { relayHeadStartMs: 50 });
+    expect(r2.route).toBe(lan1);
+    await new Promise((res) => setTimeout(res, 80));
+    expect(fast.opened).toEqual([lan1.url]);
   });
 });
 
@@ -88,7 +131,17 @@ class FakeLink {
   onEvent(h: (e: string, d: unknown) => void) { this.events.push(h); return () => {}; }
   onClose(h: (r: string) => void) { if (!this.isOpen) h("closed"); else this.closes.push(h); }
   info: Record<string, unknown> = { hostName: "Mac", speech: { ready: true } };
-  async request(m: string) { if (m !== "host.info") throw new Error(m); this.infoCalls++; return this.info; }
+  /** host.info fails this many more times (a computer still starting up). */
+  infoFailures = 0;
+  probeOk = true;
+  probes = 0;
+  async request(m: string) {
+    if (m !== "host.info") throw new Error(m);
+    this.infoCalls++;
+    if (this.infoFailures > 0) { this.infoFailures--; throw new Error("Sutra isn't fully running on your Mac right now."); }
+    return this.info;
+  }
+  async probe() { this.probes++; if (!this.probeOk) { this.close(); return false; } return true; }
   close() { if (!this.isOpen) return; this.isOpen = false; this.closes.forEach((h) => h("closed")); }
   emit(e: string) { this.events.forEach((h) => h(e, null)); }
 }
@@ -250,4 +303,101 @@ describe("connection supervisor", () => {
     expect((await late).message).toBe(MAC_NOT_REACHABLE);
     sup.stop();
   });
+
+  it("keeps asking for host.info until the computer answers it (it may still be starting)", async () => {
+    vi.useFakeTimers();
+    const link = new FakeLink();
+    link.infoFailures = 2;
+    const { sup } = supervisor(online(link));
+    await sup.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sup.snapshot().status.state).toBe("online");
+    expect(sup.snapshot().hostInfo).toBeNull();
+    await vi.advanceTimersByTimeAsync(INFO_RETRY_MS[0]);
+    expect(sup.snapshot().hostInfo).toBeNull();
+    await vi.advanceTimersByTimeAsync(INFO_RETRY_MS[1]);
+    expect(sup.snapshot().hostInfo?.hostName).toBe("Mac");
+    expect(link.infoCalls).toBe(3);
+    sup.stop();
+  });
+
+  it("forgets the last link's host.info on a new link, and marks speech not ready when told", async () => {
+    vi.useFakeTimers();
+    const links: FakeLink[] = [];
+    const dial = vi.fn(async () => { const l = new FakeLink(); links.push(l); return online(l)(); });
+    const { sup } = supervisor(dial);
+    await sup.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sup.snapshot().hostInfo?.speech.ready).toBe(true);
+    sup.markNotReady("On your Mac: The speech model is still downloading.");
+    expect(sup.snapshot().hostInfo?.speech).toMatchObject({ ready: false, error: "On your Mac: The speech model is still downloading." });
+    expect(sup.reachability()).toMatchObject({ online: false, reason: "not_ready" });
+    await vi.advanceTimersByTimeAsync(5_000); // asks again
+    expect(links[0].infoCalls).toBe(2);
+    expect(sup.snapshot().hostInfo?.speech.ready).toBe(true);
+    expect(sup.reachability()).toEqual({ online: true, reason: null, message: null });
+
+    links[0].infoFailures = 99;
+    links[0].close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sup.snapshot().status.state).toBe("online");
+    expect(links).toHaveLength(2);
+    sup.stop();
+  });
+
+  it("probes an open link on kick() and redials at once when it's dead", async () => {
+    vi.useFakeTimers();
+    const links: FakeLink[] = [];
+    const dial = vi.fn(async () => { const l = new FakeLink(); links.push(l); return online(l)(); });
+    const { sup } = supervisor(dial);
+    await sup.start();
+    await vi.advanceTimersByTimeAsync(0);
+    sup.kick(); // app resumed: the link answers, nothing changes
+    await vi.advanceTimersByTimeAsync(0);
+    expect(links[0].probes).toBe(1);
+    expect(dial).toHaveBeenCalledTimes(1);
+    links[0].probeOk = false; // the network flipped under a link that still looks open
+    sup.kick();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dial).toHaveBeenCalledTimes(2); // no backoff wait
+    expect(sup.snapshot().status.state).toBe("online");
+    sup.stop();
+  });
+
+  it("says why it's offline, and doesn't dial without a network", async () => {
+    vi.useFakeTimers();
+    let up = false;
+    const dial = vi.fn(async () => { throw new DialFailed("computer_offline"); });
+    const sup = new ConnectionSupervisor({ load: async () => pairing(), dial, revoke: async () => {}, random: () => 1, networkUp: () => up });
+    await sup.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dial).not.toHaveBeenCalled();
+    expect(sup.snapshot().status).toMatchObject({ state: "offline", reason: "no_internet" });
+    up = true;
+    sup.kick();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sup.snapshot().status).toMatchObject({ state: "offline", reason: "computer_offline", error: DIAL_MESSAGES.computer_offline });
+    expect(sup.reachability()).toMatchObject({ online: false, reason: "computer_offline" });
+    sup.stop();
+  });
+
+  it("redials sooner while audio is waiting", () => {
+    expect(backoffDelay(10, () => 1, BACKOFF_URGENT_CAP_MS)).toBe(BACKOFF_URGENT_CAP_MS);
+    expect(BACKOFF_URGENT_CAP_MS).toBeLessThanOrEqual(15_000);
+  });
+
+  it("uses a shorter relay handshake once a link has worked", async () => {
+    vi.useFakeTimers();
+    const links: FakeLink[] = [];
+    const seen: boolean[] = [];
+    const dial = vi.fn(async (_p: Pairing, o?: { fast: boolean }) => { seen.push(!!o?.fast); const l = new FakeLink(); links.push(l); return online(l)(); });
+    const { sup } = supervisor(dial);
+    await sup.start();
+    await vi.advanceTimersByTimeAsync(0);
+    links[0].close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(seen).toEqual([false, true]);
+    sup.stop();
+  });
 });
+

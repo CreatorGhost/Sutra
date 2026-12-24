@@ -3,18 +3,49 @@
 //   recording  → ● 12:04  ▂▅▇▅▂  Google Chrome          (■ Stop)  ↗  ⊘
 //   processing → ◌ Writing notes…                          (● Record)  ⊘
 //   done       → ✓ Notes ready                           (Open)
+//   asked      → ● Asked: Priya: can you share the deck? / Say: I'll send it after the call   (Copy) ×
+//                (Live assist, while Sutra's window is behind the call; ~20 s, then back to recording)
+//   detected also offers the project: (● Record · Acme)(⌄) — the chevron opens Sutra's project selector.
 // ⊘ hides the pill until the next recording (tray → "Show recording pill" brings it back).
 // On a MacBook's notched screen it's an island that grows out of the camera instead (NotchIsland).
 // It renders from state pushed by the main process and sends actions back; it owns no data itself.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, EyeOff, FileText, Loader2, Square, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { ArrowUpRight, Check, ChevronDown, Copy, EyeOff, FileText, Loader2, MessageSquareText, Square, X } from "lucide-react";
 import { desktop, type PillState } from "../desktop/bridge";
 import { clock } from "./format";
-import { useNow } from "./recorder";
 import { AppIcon, LevelBars } from "./ui";
+import { PILL_ASK_INITIAL, pillAskReducer, type PillAskCard } from "./live/pillAsk";
+import "./live/live.css";
 
-type Act = "record" | "stop" | "dismiss" | "open" | "hide";
+type Act = "record" | "stop" | "dismiss" | "open" | "hide" | "pick";
 const act = (a: Act) => desktop?.pill.action(a);
+
+/** Live assist: the "Asked to you" card the pill shows (for ~20 s, or until dismissed). */
+function usePillAsk(ask: PillAskCard | null | undefined): [PillAskCard | null, () => void] {
+  const [s, dispatch] = useReducer(pillAskReducer, PILL_ASK_INITIAL);
+  useEffect(() => { dispatch({ type: "state", ask, now: Date.now() }); }, [ask?.key, ask?.answer]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!s.shown) return;
+    const t = setInterval(() => dispatch({ type: "tick", now: Date.now() }), 1000);
+    return () => clearInterval(t);
+  }, [s.shown?.key]); // eslint-disable-line react-hooks/exhaustive-deps
+  return [s.shown, () => dispatch({ type: "dismiss" })];
+}
+/** Re-render every `everyMs` while active, for the clock. (Not the recorder's: the pill window loads no
+ *  database, and the recorder module brings the app's data layer with it.) */
+function useNow(active: boolean, everyMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const t = setInterval(() => setNow(Date.now()), everyMs);
+    return () => clearInterval(t);
+  }, [active, everyMs]);
+  return now;
+}
+/** Copy through main, so the pill never takes focus from the call. */
+const copyText = (text: string) => { if (desktop?.pill.copy) desktop.pill.copy(text); else void navigator.clipboard?.writeText(text).catch(() => {}); };
+/** "Record · Acme": the project Record would use. */
+const recordLabel = (st: PillState) => st.recorder.suggestion?.name ? `Record · ${st.recorder.suggestion.name}` : "Record";
 
 export function Pill() {
   const [st, setSt] = useState<PillState>({ mode: "hidden", recorder: { status: "idle" } });
@@ -25,6 +56,7 @@ export function Pill() {
 function FloatingPill({ st }: { st: PillState }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const now = useNow(st.mode === "recording", 500);
+  const [ask, dismissAsk] = usePillAsk(st.mode === "recording" ? st.recorder.ask : null);
 
   // Size the native window to the capsule so clicks around it pass through to the apps below.
   useLayoutEffect(() => {
@@ -35,10 +67,29 @@ function FloatingPill({ st }: { st: PillState }) {
     const ro = new ResizeObserver(send);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [st.mode]);
+  }, [st.mode, ask?.key]);
 
   const hide = <button className="close" onClick={() => act("hide")} aria-label="Hide" title="Hide (shows again next recording; or tray → Show recording pill)"><EyeOff size={15} /></button>;
   const started = st.recorder.startedAt ?? null;
+
+  // Someone asked you something while Sutra is behind the call: "Asked … / Say …", Copy, ×. Clicking it
+  // opens Sutra on that card (the user's click — nothing comes forward by itself).
+  if (st.mode === "recording" && ask) {
+    return (
+      <div className="pill-stage">
+        <div className="pill ask" ref={ref} key={`ask-${ask.key}`} role="alert" aria-live="polite"
+          onClick={() => act("open")} title="Open Sutra on this question">
+          <span className="live-dot" />
+          <span className="qa">
+            <span className="q"><span className="k">Asked</span>{ask.speaker ? `${ask.speaker}: ` : ""}{ask.question}</span>
+            <span className="a"><span className="k">Say</span>{ask.answer}</span>
+          </span>
+          <button className="pill-btn" onClick={(e) => { e.stopPropagation(); copyText(ask.answer); }} title="Copy the answer"><Copy size={13} /> Copy</button>
+          <button className="close" onClick={(e) => { e.stopPropagation(); dismissAsk(); }} aria-label="Dismiss"><X size={15} /></button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="pill-stage">
@@ -49,9 +100,10 @@ function FloatingPill({ st }: { st: PillState }) {
               <AppIcon src={st.icon} name={st.app} />
               <span className="who">{st.app}</span>
               <span className="what">in call</span>
-              <button className="pill-btn" onClick={() => act("record")} title={st.service ? `Record this ${st.service} call` : "Record this call"}>
-                <span className="rec-ring" /> Record
+              <button className="pill-btn split" onClick={() => act("record")} title={st.service ? `Record this ${st.service} call` : "Record this call"}>
+                <span className="rec-ring" /> {recordLabel(st)}
               </button>
+              <button className="pill-chev" onClick={() => act("pick")} aria-label="Choose the project" title="Choose the project (opens Sutra)"><ChevronDown size={14} /></button>
               <button className="close" onClick={() => act("dismiss")} aria-label="Dismiss"><X size={16} /></button>
             </>
           )}
@@ -103,6 +155,8 @@ function NotchIsland({ st, notch }: { st: PillState; notch: { width: number; hei
   const [hover, setHover] = useState(false);
   const [peek, setPeek] = useState(false);
   const mode = st.mode;
+  // Live assist: a question for the user opens the island on its own (not while the user has it tucked away).
+  const [ask, dismissAsk] = usePillAsk(st.mode === "recording" && !st.tucked ? st.recorder.ask : null);
 
   useEffect(() => {
     if (mode === "hidden") { setOpen(false); setHover(false); desktop?.pill.hover(false); return; }
@@ -124,16 +178,18 @@ function NotchIsland({ st, notch }: { st: PillState; notch: { width: number; hei
   const now = useNow(s.mode === "recording", 500);
   // Hidden by the user: tucked behind the camera (nothing shows), but hovering the notch still opens Stop.
   const tucked = !!st.tucked;
-  const expanded = open && (hover || (peek && !tucked));
+  const expanded = open && (hover || (peek && !tucked) || !!ask);
   // Hug the camera: just enough beside it for an icon, or the dot + timer while recording.
   const started = s.recorder.startedAt ?? null;
   const time = started ? clock(now - started) : "0:00";
   const wing = s.mode === "recording" ? (time.length > 5 ? 66 : 56) : 30;
   const size = !open || (tucked && !expanded)
     ? { width: notch.width, height: notch.height }
-    : expanded
-      ? { width: Math.max(notch.width + 145, 330), height: notch.height + 50 }
-      : { width: notch.width + wing * 2, height: notch.height };
+    : expanded && ask
+      ? { width: Math.max(notch.width + 250, 470), height: notch.height + 76 }
+      : expanded
+        ? { width: Math.max(notch.width + 145, s.mode === "detected" && s.recorder.suggestion ? 380 : 330), height: notch.height + 50 }
+        : { width: notch.width + wing * 2, height: notch.height };
   const enter = (on: boolean) => { setHover(on); desktop?.pill.hover(on); };
 
   let left: React.ReactNode = null, right: React.ReactNode = null, title = "", sub = "", actions: React.ReactNode = null, lead: React.ReactNode = null;
@@ -142,8 +198,10 @@ function NotchIsland({ st, notch }: { st: PillState; notch: { width: number; hei
     right = <span className="ni-pulse" />;
     lead = <AppIcon src={s.icon} name={s.app} size={28} />;
     title = s.app ?? "Call"; sub = s.service ? `${s.service} call` : "In a call";
+    if (s.recorder.suggestion?.name) sub = `${sub} · ${s.recorder.suggestion.name}`;
     actions = <>
-      <button className="ni-btn rec" onClick={() => act("record")}><span className="rec-ring" /> Record</button>
+      <button className="ni-btn rec" onClick={() => act("record")} title={recordLabel(s)}><span className="rec-ring" /> Record</button>
+      <button className="ni-icon" onClick={() => act("pick")} aria-label="Choose the project" title="Choose the project (opens Sutra)"><ChevronDown size={13} /></button>
       <button className="ni-icon" onClick={() => act("dismiss")} aria-label="Dismiss" title="Not this call"><X size={13} /></button>
     </>;
   } else if (s.mode === "recording") {
@@ -182,11 +240,25 @@ function NotchIsland({ st, notch }: { st: PillState; notch: { width: number; hei
           <span aria-hidden="true" />
           <div className="ni-wing r">{right}</div>
         </div>
-        <div className="ni-panel">
-          {lead}
-          <div className="ni-text"><div className="ni-title">{title}</div><div className="ni-sub">{sub}</div></div>
-          <div className="ni-actions">{actions}</div>
-        </div>
+        {ask && s.mode === "recording" ? (
+          <div className="ni-panel ask" role="alert" onClick={() => act("open")} title="Open Sutra on this question">
+            <span className="ni-lead"><MessageSquareText size={14} /></span>
+            <div className="ni-qa">
+              <div className="q"><span className="k">Asked</span>{ask.speaker ? `${ask.speaker}: ` : ""}{ask.question}</div>
+              <div className="a"><span className="k">Say</span>{ask.answer}</div>
+            </div>
+            <div className="ni-actions">
+              <button className="ni-btn" onClick={(e) => { e.stopPropagation(); copyText(ask.answer); }}><Copy size={11} /> Copy</button>
+              <button className="ni-icon" onClick={(e) => { e.stopPropagation(); dismissAsk(); }} aria-label="Dismiss"><X size={13} /></button>
+            </div>
+          </div>
+        ) : (
+          <div className="ni-panel">
+            {lead}
+            <div className="ni-text"><div className="ni-title">{title}</div><div className="ni-sub">{sub}</div></div>
+            <div className="ni-actions">{actions}</div>
+          </div>
+        )}
       </div>
     </div>
   );

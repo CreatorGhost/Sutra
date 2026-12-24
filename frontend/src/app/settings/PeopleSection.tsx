@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Pencil, Trash2, UserCheck, UserPlus } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { ArrowRight, Pencil, Trash2, UserCheck, UserPlus } from "lucide-react";
 import { api } from "../../local/sutra";
 import { notifyDataChanged } from "../events";
 import { friendlyError } from "../ui";
@@ -9,6 +10,7 @@ type Person = { id: number; canonical_name: string; is_me: number; provisional: 
 
 /** The people Sutra knows: you first, who it recognizes by voice, rename / mark as me / delete / add. */
 export function PeopleSection({ toast }: SectionProps) {
+  const nav = useNavigate();
   const [people, setPeople] = useState<Person[] | null>(null);
   const [editing, setEditing] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
@@ -40,7 +42,12 @@ export function PeopleSection({ toast }: SectionProps) {
 
   return (
     <>
-      <Group label="People" hint="Name a speaker inside any meeting and Sutra learns their voice, so it can tell who's talking next time.">
+      <Group>
+        <Row title="Everyone's meetings and open actions" desc="Each person has a page with the meetings they were in and what they owe.">
+          <button className="btn sm" onClick={() => nav("/people")}>Open People <ArrowRight size={13} /></button>
+        </Row>
+      </Group>
+      <Group label="Manage" hint="Name a speaker inside any meeting and Sutra learns their voice, so it can tell who's talking next time.">
         {people && people.length === 0 && <div className="set-empty">No one yet. Add yourself first so your lines are always tagged as you.</div>}
         {people?.map((p) => {
           if (editing === p.id) {

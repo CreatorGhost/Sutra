@@ -15,7 +15,7 @@ runMigrations({
   columns: (t) => (raw.prepare(`PRAGMA table_info(${t})`).all() as any[]).map((r) => String(r.name)),
 });
 const store = adapt(raw as any);
-vi.mock("../db", () => ({ q: (s: string, p?: any[]) => store.q(s, p), run: (s: string, p?: any[]) => store.run(s, p), exec: (s: string) => store.exec(s), persist: async () => {} }));
+vi.mock("../db", () => ({ q: (s: string, p?: any[]) => store.q(s, p), run: (s: string, p?: any[]) => store.run(s, p), exec: (s: string) => store.exec(s), batch: (st: any[]) => store.batch(st), persist: async () => {} }));
 
 // Two clearly different voices (unit vectors, 256-d like a typical local embedding model).
 const voice = (axis: number, jitter = 0) => { const v = new Array(256).fill(0); v[axis] = 1; v[(axis + 1) % 256] = jitter; return v; };
@@ -64,18 +64,42 @@ describe("local speech → ingest", () => {
     expect((await repo.turnsForClustering(s.id))[0].vec).toBeFalsy();
   });
 
-  it("English mode translates through the text engine only when the local model didn't", async () => {
+  it("English mode: only the cloud text engine translates per window, and only when the local model didn't", async () => {
     await repo.putSettings({ transcript_lang: "english" });
+    const cloudText = { ...text, id: "cloud" };
+    const viaCloud = () => new providers.ComposedProvider(new providers.LocalSpeechProvider("qwen3-asr-0.6b"), cloudText);
     const s = await repo.createSession("electron", "meeting", "Zoom");
     next = { text: "", duration: 10, translated: false, segments: [seg(0, 2, "kal milte hain", "0", null)] };
-    const r1 = await ingest.ingestWindow(s.id, wav(), 0, local(), "w.wav", undefined, { channel: 1 });
+    const r1 = await ingest.ingestWindow(s.id, wav(), 0, viaCloud(), "w.wav", undefined, { channel: 1 });
     expect(r1.turns[0].text).toBe("EN:kal milte hain");
     text.translate.mockClear();
     next = { text: "", duration: 10, translated: true, segments: [seg(0, 2, "See you tomorrow", "0", null)] };
-    const r2 = await ingest.ingestWindow(s.id, wav(), 1, local(), "w.wav", undefined, { channel: 1 });
+    const r2 = await ingest.ingestWindow(s.id, wav(), 1, viaCloud(), "w.wav", undefined, { channel: 1 });
     expect(text.translate).not.toHaveBeenCalled();
     expect(r2.turns[0].text).toBe("See you tomorrow");
+    // An agent engine (or a paired Mac) never runs per window: the line stays as spoken until the session's
+    // batched pass after the notes (translation.ts).
+    next = { text: "", duration: 10, translated: false, segments: [seg(0, 2, "kal milte hain", "0", null)] };
+    const r3 = await ingest.ingestWindow(s.id, wav(), 2, local(), "w.wav", undefined, { channel: 1 });
+    expect(text.translate).not.toHaveBeenCalled();
+    expect(r3.turns[0].text).toBe("kal milte hain");
     await repo.putSettings({ transcript_lang: "hinglish" });
+  });
+
+  it("a replayed window replaces its lines for that channel only — no duplicates, the other channel kept", async () => {
+    const s = await repo.createSession("electron", "meeting", "Zoom");
+    next = { text: "", duration: 10, translated: false, segments: [seg(0, 2, "remote one", "0", null), seg(3, 4, "remote two", "0", null)] };
+    await ingest.ingestWindow(s.id, wav(), 4, local(), "w.wav", undefined, { channel: 1 });
+    next = { text: "", duration: 10, translated: false, segments: [seg(0, 2, "my line", "0", null)] };
+    await ingest.ingestWindow(s.id, wav(), 4, local(), "w.wav", undefined, { channel: 0 });
+    // Crash recovery replays the call channel's window 4 (and a replay that hears nothing keeps the lines).
+    next = { text: "", duration: 10, translated: false, segments: [seg(0, 2, "remote one", "0", null), seg(3, 4, "remote two", "0", null)] };
+    const again = await ingest.ingestWindow(s.id, wav(), 4, local(), "w.wav", undefined, { channel: 1 });
+    next = { text: "", duration: 10, translated: false, segments: [] };
+    await ingest.ingestWindow(s.id, wav(), 4, local(), "w.wav", undefined, { channel: 0 });
+    const rows = await store.q<any>("SELECT id, text, channel FROM turns WHERE session_id=? ORDER BY id", [s.id]);
+    expect(rows.map((r: any) => r.text).sort()).toEqual(["my line", "remote one", "remote two"]);
+    expect(again.turns.map((t: any) => t.id)).toEqual(rows.filter((r: any) => r.channel === 1).map((r: any) => r.id));
   });
 
   it("per-window diarizer labels are reconciled across windows by voiceprint, and enrolled people are named", async () => {

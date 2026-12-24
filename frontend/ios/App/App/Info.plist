@@ -30,7 +30,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Sutra connects to your Mac's local proxy during development so you can test hybrid AI features on your own device.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Sutra records conversation audio only while you start capture, processes it into private memories, and does not store raw audio by default.</string>
+	<string>Sutra records conversation audio only while you start capture and turns it into private memories. Audio is kept only until it's transcribed — encrypted on this phone while it waits for your paired computer.</string>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

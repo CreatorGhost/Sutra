@@ -1,7 +1,9 @@
 import type { Provider } from "../providers/provider";
 import { isFullTextEngine } from "../providers";
 import { ANSWER_SCHEMA, CHAT_SYSTEM } from "./aiPrompts";
-import { expand, nearestEntities, relatedConversations } from "./graph";
+import { entitiesByWords, expand, nearestEntities, relatedConversations } from "./graph";
+import { prioritized } from "./priority";
+import { STOPWORDS } from "./util";
 import { actionsForConversations, askScopeForProject, conversationsBetween, getProject, getSettings, listProjects, memoryCardsForConversations, projectConversationIds, searchTurns, topPriors } from "./repo";
 import { speakerName } from "./speakers";
 import { searchMemories } from "./search";
@@ -27,7 +29,7 @@ export function timeWindow(message: string, now = new Date()): [string, string] 
   return from ? [sqlTs(from), sqlTs(to)] : null;
 }
 
-const STOP = new Set("the and for are was were what who whom whose when where which why how did does do about with from that this these those have has had you your our they them their there then than into onto over said say says tell told any all can could would should will just also like something anything about on in of to a an is it me my i we us he she his her".split(" "));
+const STOP = STOPWORDS;
 
 /** The words worth finding in a transcript: not filler, not the project's own name. */
 export function questionWords(message: string, projectName?: string | null): string[] {
@@ -50,8 +52,10 @@ export function mentionedProject<T extends { name?: string | null }>(message: st
  *  user's transcript-sharing setting); `inferProject` false never picks a project from the question's words —
  *  picking one can open its code folders to the agent. */
 export async function chat(message: string, provider: Provider, history: { role: string; content: string }[] = [], projectId: number | null = null,
-                           opts: { transcripts?: boolean; inferProject?: boolean; priors?: boolean; graph?: boolean; outside?: boolean } = {}) {
-  const { transcripts = true, inferProject = true, priors: priorsOn = true, graph = true, outside = false } = opts;
+                           opts: { transcripts?: boolean; inferProject?: boolean; priors?: boolean; graph?: boolean; outside?: boolean;
+                                   /** The answer so far while it's written (engines that stream; "" = starting over). */
+                                   onDelta?: (textSoFar: string) => void } = {}) {
+  const { transcripts = true, inferProject = true, priors: priorsOn = true, graph = true, outside = false, onDelta } = opts;
   message = (message || "").trim();
   if (!message) return { answer: "Please ask a question.", supported: false, citations: [], retrieved: [] };
   // No project picked, but the question names one ("on MCS …"): ask about that project.
@@ -77,6 +81,8 @@ export async function chat(message: string, provider: Provider, history: { role:
   if (graph && provider.canEmbed !== false) {
     try { const [qvec] = await provider.embed([message]); seeds = await nearestEntities(qvec, 5, 0.25); } catch { /* keyword-only */ }
   }
+  // Engines that can't embed (agent CLIs on desktop): seed the graph from entities the question names.
+  if (graph && !seeds.length) seeds = await entitiesByWords(questionWords(message, project?.name), 5).catch(() => []);
   const sub = await expand(seeds, 2, 40);
   // Meetings the graph links to the question that search didn't surface — including other projects'
   // ("you worked on something like this in X"). They're context and citable, like the search hits.
@@ -153,7 +159,7 @@ export async function chat(message: string, provider: Provider, history: { role:
   const user = (hist ? `Conversation so far:\n${hist}\n\n` : "") + `Context:\n${context}\n\nUser question: ${message}`;
 
   const scope = project ? await askScopeForProject(project.id).catch(() => null) : null;
-  const data = await provider.chat(ANSWER_SCHEMA, CHAT_SYSTEM, user, scope);
+  const data = await prioritized(provider, "interactive").chat(ANSWER_SCHEMA, CHAT_SYSTEM, user, onDelta ? { ...scope, onDelta } : scope);
   const cited = new Set<number>(data.citation_conversation_ids ?? []);
   const cite = (m: any) => ({ conversation_id: m.conversation_id, title: m.title, date: m.started_at ? String(m.started_at).slice(0, 10) : null });
   let citations: any[] = [];

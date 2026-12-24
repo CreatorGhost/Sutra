@@ -13,7 +13,7 @@ runMigrations({
   columns: (t) => (raw.prepare(`PRAGMA table_info(${t})`).all() as any[]).map((r) => String(r.name)),
 });
 const store = adapt(raw as any);
-vi.mock("../db", () => ({ q: (s: string, p?: any[]) => store.q(s, p), run: (s: string, p?: any[]) => store.run(s, p), exec: (s: string) => store.exec(s), persist: async () => {} }));
+vi.mock("../db", () => ({ q: (s: string, p?: any[]) => store.q(s, p), run: (s: string, p?: any[]) => store.run(s, p), exec: (s: string) => store.exec(s), batch: (st: any[]) => store.batch(st), persist: async () => {} }));
 
 let repo: typeof import("../repo");
 beforeAll(async () => { repo = await import("../repo"); });

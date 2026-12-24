@@ -6,12 +6,20 @@ import { shortDate } from "./format";
 import { friendlyError } from "./ui";
 import { EnginePicker } from "./EnginePicker";
 import { Markdown } from "./Markdown";
+import { StreamingAnswer } from "./StreamingAnswer";
 import { MeetingTile } from "./meetingTile";
+import { EngineLine, engineUseSince } from "./engineUse";
+import { PageHeader } from "./ui/kit";
+import type { EngineUse } from "../providers/agentProvider";
 
 /** Starters for questions across meetings; the period ones pull in that period's meetings (chat.timeWindow). */
 const SUGGESTIONS = ["What did I promise this week?", "What was decided last week?", "What's still open from yesterday?", "Who asked me for something this week?"];
 
-interface Turn { q: string; a?: string; supported?: boolean; citations?: { conversation_id: number; title: string; date: string | null }[] }
+interface Turn {
+  q: string; a?: string; supported?: boolean; citations?: { conversation_id: number; title: string; date: string | null }[]; engine?: EngineUse | null; failed?: boolean;
+  /** The answer so far while it's being written (engines that stream). */
+  partial?: string;
+}
 
 /** "Ask Sutra" across every meeting — grounded answers with links back to the meetings they came from. */
 export function AskAll() {
@@ -33,11 +41,14 @@ export function AskAll() {
     const history = turns.flatMap((t) => (t.a ? [{ role: "user", content: t.q }, { role: "assistant", content: t.a }] : []));
     setTurns((xs) => [...xs, { q: question }]);
     let res: Turn;
+    const before = Date.now();
     try {
-      const r: any = await api.chat(question, history, projectId);
-      res = { q: question, a: r.answer, supported: r.supported, citations: r.citations };
+      // The answer so far, while the engine writes it ("" when it starts over).
+      const onDelta = (text: string) => setTurns((xs) => xs.map((x) => (x.q === question && x.a === undefined ? { ...x, partial: text } : x)));
+      const r: any = await api.chat(question, history, projectId, { onDelta });
+      res = { q: question, a: r.answer, supported: r.supported, citations: r.citations, engine: engineUseSince(before) };
       if (projectId == null && r.project) setProjectId(r.project.id); // the question named a project
-    } catch (e) { res = { q: question, a: friendlyError(e), supported: false }; }
+    } catch (e) { res = { q: question, a: friendlyError(e), supported: false, failed: true }; }
     setTurns((xs) => xs.map((x) => (x.q === question && !x.a ? res : x)));
   };
 
@@ -53,15 +64,11 @@ export function AskAll() {
       </div>
       <div className="scroll">
         <div className="doc">
-          <div className="m-hero">
-            <span className="tile lg thread-tile"><Sparkles size={24} /></span>
-            <h1 className="m-title">Ask Sutra</h1>
-          </div>
-          <p className="m-sub">
+          <PageHeader title="Ask Sutra" meta={<span>
             {project
               ? <>Answers from <b>{project.name || "this project"}</b>’s meetings{project.folder_count && project.code_access ? " and its code" : ""}, with links to where they were said.</>
               : "Answers come only from your own meetings, with links to where they were said."}
-          </p>
+          </span>} />
           {!turns.length && (
             <div className="ask-suggest">
               {SUGGESTIONS.map((x) => (
@@ -74,8 +81,10 @@ export function AskAll() {
               {turns.map((t, i) => (
                 <Fragment key={i}>
                   <div className="chat-q"><div className="bubble">{t.q}</div></div>
-                  <div className="chat-a">
-                    {t.a === undefined ? <p className="muted thinking"><Loader2 size={14} className="spin" /> {project?.folder_count && project.code_access ? "Searching meetings and code…" : "Searching your meetings…"}</p> : <Markdown text={t.a} />}
+                  <div className={`chat-a${t.failed ? " err" : ""}`} role={t.failed ? "alert" : undefined}>
+                    {t.a === undefined ? (t.partial ? <StreamingAnswer text={t.partial} /> : <p className="muted thinking"><Loader2 size={14} className="spin" /> {project?.folder_count && project.code_access ? "Searching meetings and code…" : "Searching your meetings…"}</p>)
+                      : t.failed ? <p>{t.a}</p> : <Markdown text={t.a} />}
+                    <EngineLine use={t.engine} />
                     {!!t.citations?.length && (
                       <div className="sources">
                         {t.citations.map((c) => (

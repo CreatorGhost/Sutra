@@ -2,13 +2,15 @@
 // main process; kept separate so it can be exercised from plain Node — see __tests__/pipeline.test.ts).
 //
 // Per window: VAD cuts speech into phrases (≤ 20 s — Whisper decodes 30 s at most and Qwen3-ASR has
-// no timestamps of its own) → the diarizer finds who spoke when → phrases are split at speaker changes
-// → each piece is transcribed → each piece gets its diarizer speaker (most overlap) and a voiceprint.
-// Audio arrives as an in-memory WAV and is never written anywhere.
+// no timestamps of its own); no speech → done, nothing else runs. Otherwise the diarizer finds who spoke
+// when → phrases are split at speaker changes → each piece is transcribed → each piece gets its diarizer
+// speaker (most overlap) and a voiceprint. Only VAD + the recognizer are required: if speaker separation
+// or voiceprints fail, the text comes back without them (`degraded` says why) instead of failing.
+// Audio arrives as an in-memory WAV; this process never writes it anywhere.
 import type * as Sherpa from "sherpa-onnx-node";
 import { MIN_EMBED_SECONDS, assignSpeakers, normalizeEmbedding, parseWav, resampleLinear, splitAtSpeakerChanges, type ModelFiles, type Span, type SpeakerTurn } from "../../src/shared/speechAlign";
 import { extractTarBz2, listFiles } from "./archive";
-import type { AsrConfig, TranscribeJob, TranscribeResult, WorkerRequest, WorkerSegment } from "./protocol";
+import type { AsrConfig, TranscribeJob, TranscribeResult, WarmJob, WorkerRequest, WorkerSegment } from "./protocol";
 
 const SR = 16000;
 let sherpa: typeof Sherpa | null = null;
@@ -112,13 +114,29 @@ export async function transcribe(job: TranscribeJob): Promise<TranscribeResult> 
   const wav = parseWav(job.wav);
   const samples = resampleLinear(wav.samples, wav.sampleRate, SR);
   const duration = samples.length / SR;
-  const turns: SpeakerTurn[] = job.separate
-    ? (await getDiarizer(job.speakers, job.threads)).process(samples).map((t) => ({ start: t.start, end: t.end, speaker: t.speaker }))
-    : [];
+  let degraded: string | undefined;
+  const skipSpeakers = (what: string, e: unknown) => {
+    degraded ??= `${what} failed, so this part has no speaker separation (${String((e as any)?.message ?? e).slice(0, 160)}).`;
+  };
+
+  // VAD first: a window with nobody talking costs neither the diarizer nor the recognizer.
+  const spoken = job.asr ? speechSpans(await getVad(job.speakers), samples) : null;
+  if (spoken && !spoken.length) return { duration, segments: [] };
+
+  let turns: SpeakerTurn[] = [];
+  if (job.separate) {
+    try {
+      turns = (await getDiarizer(job.speakers, job.threads)).process(samples).map((t) => ({ start: t.start, end: t.end, speaker: t.speaker }));
+    } catch (e) {
+      diarizer = null; // a broken model: rebuilt (and re-tried) next time, never taken down with us
+      skipSpeakers("Speaker separation", e);
+    }
+  }
+  const separated = job.separate && !degraded;
 
   let pieces: (Span & { text: string })[];
   if (job.asr) {
-    const spans = splitAtSpeakerChanges(speechSpans(await getVad(job.speakers), samples), turns);
+    const spans = splitAtSpeakerChanges(spoken!, turns);
     const rec = await getRecognizer(job.asr, job.threads);
     pieces = [];
     for (const sp of spans) {
@@ -131,19 +149,35 @@ export async function transcribe(job: TranscribeJob): Promise<TranscribeResult> 
     pieces = job.segments ?? [];
   }
 
-  const speakers = job.separate ? assignSpeakers(pieces, turns) : pieces.map(() => null);
-  const e = job.separate && pieces.length ? await getEmbedder(job.speakers, job.threads) : null;
-  const segments: WorkerSegment[] = pieces.map((p, i) => ({
-    start: p.start, end: p.end, text: p.text, speaker: speakers[i],
-    embedding: e && p.end - p.start >= MIN_EMBED_SECONDS ? embed(e, slice(samples, p)) : null,
-  }));
-  return { duration, segments };
+  const speakers = separated ? assignSpeakers(pieces, turns) : pieces.map(() => null);
+  let e: Sherpa.SpeakerEmbeddingExtractor | null = null;
+  if (separated && pieces.length) {
+    try { e = await getEmbedder(job.speakers, job.threads); } catch (err) { embedder = null; skipSpeakers("Voiceprints", err); }
+  }
+  const voiceprint = (p: Span): number[] | null => {
+    if (!e || p.end - p.start < MIN_EMBED_SECONDS) return null;
+    try { return embed(e, slice(samples, p)); } catch { return null; }
+  };
+  const segments: WorkerSegment[] = pieces.map((p, i) => ({ start: p.start, end: p.end, text: p.text, speaker: speakers[i], embedding: voiceprint(p) }));
+  return degraded ? { duration, segments, degraded } : { duration, segments };
+}
+
+/** Load the recognizer (and VAD / speaker models) so the first window doesn't pay for it. */
+export async function warm(job: WarmJob): Promise<void> {
+  if (job.speakers?.vad) await getVad(job.speakers);
+  if (job.asr) await getRecognizer(job.asr, job.threads);
+  if (job.separate && job.speakers) {
+    try { await getDiarizer(job.speakers, job.threads); await getEmbedder(job.speakers, job.threads); }
+    catch { diarizer = null; embedder = null; /* reported when a window actually needs them */ }
+  }
 }
 
 export async function handle(msg: WorkerRequest): Promise<unknown> {
   switch (msg.type) {
     case "transcribe": return transcribe(msg.job);
+    case "warm": return warm(msg.job);
     case "extract": return extractTarBz2(msg.archive, msg.dest);
     case "list": return listFiles(msg.root);
+    case "probe": return { version: String((await loadSherpa()).version ?? "") };
   }
 }

@@ -8,8 +8,9 @@
 import { spawn } from "node:child_process";
 import { createReadStream, existsSync } from "node:fs";
 import { mkdir, readdir, rm } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join, relative, win32 } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { isAscii } from "./paths";
 
 function systemTar(): string | null {
   if (process.platform === "win32") {
@@ -21,8 +22,12 @@ function systemTar(): string | null {
 }
 
 function runTar(bin: string, archive: string, dest: string): Promise<boolean> {
+  // Windows: tar.exe reads its arguments in the ANSI code page, so a folder with other characters (a user
+  // named "Ädität") can't be named in them; it runs inside `dest` with an ASCII relative name instead.
+  const rel = process.platform === "win32" && !(isAscii(archive) && isAscii(dest)) ? win32.relative(dest, archive) : null;
+  const inDest = !!rel && isAscii(rel) && !win32.isAbsolute(rel);
   return new Promise((resolve) => {
-    const child = spawn(bin, ["-xjf", archive, "-C", dest], { windowsHide: true, stdio: "ignore" });
+    const child = spawn(bin, inDest ? ["-xjf", rel!, "-C", "."] : ["-xjf", archive, "-C", dest], { windowsHide: true, stdio: "ignore", ...(inDest ? { cwd: dest } : {}) });
     child.on("error", () => resolve(false));
     child.on("close", (code) => resolve(code === 0));
   });

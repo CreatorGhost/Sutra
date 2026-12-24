@@ -10,6 +10,8 @@
 //   3. process       — a process that only exists during a call (Zoom's CptHost).
 //   4. window title  — "Zoom Meeting", "Meet - abc-defg-hij", "… | Microsoft Teams" call windows.
 // macOS exposes no mic-consumer API without native code, so there 2–4 carry the detection.
+// Windows has no browser tabs to read: a browser holding the mic counts only alongside a meeting window
+// title (Observation.browserNeedsService), which also names the service.
 
 export interface MicConsumer { name?: string; path?: string }
 export interface BrowserTab { browser: string; url: string }
@@ -21,6 +23,10 @@ export interface Observation {
   windows?: WindowInfo[];
   /** Executable names or full paths of running processes. */
   processes?: string[];
+  /** A browser holding the mic is a call only when a meeting tab or window title names the service (and
+   *  then it's reported under that service). Set on Windows, where browsers also hold the mic for voice
+   *  typing, voice notes and the like, and no tabs can be read. */
+  browserNeedsService?: boolean;
 }
 
 export interface Detection {
@@ -152,6 +158,36 @@ const PROCESS_RULES: [RegExp, string, string][] = [
   [/(^|[\\/])CptHost(\.exe)?$/i, "Zoom", "Zoom"],
 ];
 
+/** The browser a window belongs to, from the title Windows/Linux browsers give their windows ("Meet -
+ *  abc-defg-hij - Google Chrome", "… - Profile 1 - Microsoft​ Edge", "… — Mozilla Firefox"); null when
+ *  the title doesn't say (macOS titles never do). */
+export function browserFromWindowTitle(title: string): string | null {
+  const t = String(title ?? "").replace(/\u200b/g, "").trim();
+  const m = t.match(/\s[-–—]\s(Google Chrome|Microsoft Edge|Mozilla Firefox|Firefox(?: Developer Edition| Nightly)?|Brave|Opera|Vivaldi|Chromium|Arc|Zen Browser)(?:\s+(?:Private Browsing|\([^)]*\)))?$/i);
+  if (!m) return null;
+  const n = m[1].toLowerCase();
+  if (n === "google chrome") return "Google Chrome";
+  if (n === "microsoft edge") return "Microsoft Edge";
+  if (n.includes("firefox")) return "Firefox";
+  if (n === "brave") return "Brave Browser";
+  if (n === "zen browser") return "Zen";
+  return m[1][0].toUpperCase() + m[1].slice(1).toLowerCase(); // Opera, Vivaldi, Chromium, Arc
+}
+
+/** The meeting service a window's title shows, preferring `browser`'s own windows (any window whose
+ *  owner isn't known comes second; another browser's windows never count). */
+function titleService(windows: WindowInfo[], browser: string): string | null {
+  const owned = (w: WindowInfo) => (w.app ? appName(w.app) : browserFromWindowTitle(w.title));
+  for (const pass of [(o: string | null) => o === browser, (o: string | null) => o == null]) {
+    for (const w of windows) {
+      if (!pass(owned(w))) continue;
+      const hit = TITLE_RULES.find(([re]) => re.test(w.title));
+      if (hit) return hit[1];
+    }
+  }
+  return null;
+}
+
 export function serviceForUrl(url: string): string | null {
   for (const [re, svc] of URL_RULES) if (re.test(url)) return svc;
   return null;
@@ -171,7 +207,12 @@ export function detectMeeting(obs: Observation): Detection | null {
     // Path first (…/Google Chrome.app/… → the outer app), then a macOS bundle id, then the name.
     const app = (c.path ? appName(c.path) : "") || appFromBundleId(c.name) || appName(c.name ?? raw);
     if (IGNORED.test(app) || !CALL_CAPABLE.has(app)) continue;
-    const svc = isBrowser(app) ? (tabHit && tabHit.t.browser === app ? tabHit.svc! : undefined) : app;
+    let svc = isBrowser(app) ? (tabHit && tabHit.t.browser === app ? tabHit.svc! : undefined) : app;
+    if (!svc && obs.browserNeedsService) {
+      // Windows: a browser on the mic is a call only with a meeting window open (voice typing isn't).
+      svc = titleService(obs.windows ?? [], app) ?? undefined;
+      if (!svc) continue;
+    }
     return { app, service: svc, appPath: c.path, source: "mic", key: key(app, svc) };
   }
 
@@ -189,7 +230,10 @@ export function detectMeeting(obs: Observation): Detection | null {
   for (const w of obs.windows ?? []) {
     for (const [re, svc, fixedApp] of TITLE_RULES) {
       if (!re.test(w.title)) continue;
-      const app = fixedApp ?? (w.app ? appName(w.app) : "Browser");
+      // The browser showing it when the title says so (Zoom's or Teams' web client too); else the app the
+      // title implies; else "Browser" (sameCall matches it to the call seen through another signal).
+      const owner = w.app ? appName(w.app) : browserFromWindowTitle(w.title);
+      const app = owner && isBrowser(owner) ? owner : fixedApp ?? owner ?? "Browser";
       return { app, service: svc, source: "window", key: key(app, svc) };
     }
   }
@@ -392,6 +436,17 @@ export function parsePactlSourceOutputs(text: string): MicConsumer[] {
     if (!name) continue;
     if (/pavucontrol|pulseaudio|pipewire|peak detect/i.test(`${name} ${prop("application.id") ?? ""} ${prop("media.name") ?? ""}`)) continue;
     out.push({ name: appName(binary || name), path: binary });
+  }
+  return out;
+}
+
+/** Windows: image names from `tasklist /fo csv /nh` ("CptHost.exe","1234","Console","1","12,345 K");
+ *  the "INFO: No tasks are running…" line when nothing matched a filter yields nothing. */
+export function parseTasklistCsv(text: string): string[] {
+  const out: string[] = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const m = line.match(/^"([^"]+)","\d+"/);
+    if (m) out.push(m[1]);
   }
   return out;
 }

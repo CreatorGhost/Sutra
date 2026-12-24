@@ -116,6 +116,6 @@ export function agentsFromHost(engines: EngineSummary[]): AgentStatus[] {
     id: e.id, label: e.label, installed: e.ready, path: null, version: null, signedIn: e.ready ? true : null,
     account: e.account, models: e.models, defaultModel: e.defaultModel, install: "", signIn: "",
     ...(e.modelNames ? { modelNames: e.modelNames } : {}), ...(e.contexts ? { contexts: e.contexts } : {}),
-    hint: e.ready ? null : "Set it up on your Mac",
+    hint: e.ready ? null : "Set it up on your computer",
   }));
 }

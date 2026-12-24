@@ -4,6 +4,8 @@ import { Check, Cloud, ExternalLink, Loader2, QrCode, RefreshCw, Smartphone } fr
 import { desktop, type PairingStatus } from "../../desktop/bridge";
 import type { RelaySetupState, SetupStep } from "../../shared/pairing/relaySetup";
 import { friendlyError } from "../ui";
+import { secureStoreName } from "../platform";
+import { api } from "../../local/sutra";
 import { Group, Row, RowMenu, Status, type SectionProps } from "./kit";
 
 // Phones (desktop only): pair the Sutra phone app with this computer. A paired phone records, then this
@@ -67,7 +69,7 @@ export function PhonesSection({ toast }: SectionProps) {
 
   return (
     <>
-      <Group hint={st.sealed ? undefined : "This computer has no system keychain, so pairing keys are kept unencrypted in Sutra's data folder."}>
+      <Group hint={st.sealed ? undefined : `Sutra couldn't use ${secureStoreName()} here, so pairing keys are kept unencrypted in Sutra's data folder.`}>
         {st.offer ? (
           <PairPanel offer={st.offer} busy={busy} onNew={newCode} onCancel={() => void pairing.cancelOffer()} />
         ) : justPaired ? (
@@ -86,22 +88,32 @@ export function PhonesSection({ toast }: SectionProps) {
       {st.devices.length > 0 && (
         <Group label="Paired phones">
           {st.devices.map((d) => removing === d.id ? (
-            <Row key={d.id} title={`Remove ${d.name}?`} desc="It stops using this computer until you pair it again.">
+            <Row key={d.id} title={`Remove ${d.name}?`}
+              desc={`${d.name} stops sending recordings here. Anything still waiting on it stays on the phone until you pair it again — and its meetings already on this computer stay.`}>
               <div className="actions">
                 <button className="btn sm" onClick={() => setRemoving(null)}>Cancel</button>
                 <button className="btn sm danger" onClick={() => remove(d.id)}>Remove</button>
               </div>
             </Row>
           ) : (
-            <Row key={d.id} title={<><span className="phone-glyph" aria-hidden="true"><Smartphone size={15} /></span>{d.name}</>}
+            <Row key={d.id} title={<><span className="phone-glyph" aria-hidden="true"><Smartphone size={15} /></span>{d.name}
+                <span className={`kchip phone-state${d.connected ? " on" : ""}`}><i className={`dot${d.connected ? " ok" : ""}`} />{d.connected ? "Connected" : d.lastSeenAt ? "Not connected" : "Never connected"}</span></>}
               desc={<span className="phone-status">
-                {d.connected ? <><i className="dot ok" />Connected now · {d.via.includes("lan") ? "same Wi-Fi" : "via your relay"}</> : ago(d.lastSeenAt)}
+                {d.connected ? <>{d.via.includes("lan") ? "On the same Wi-Fi" : "Through your relay"}</> : ago(d.lastSeenAt)}
                 <span className="set-sub">{platformLabel(d.platform)}</span>
               </span>}>
-              <RowMenu label={`${d.name} options`} items={[{ label: "Remove", danger: true, onSelect: () => setRemoving(d.id) }]} />
+              <RowMenu label={`${d.name} options`} items={[{ label: "Remove…", danger: true, onSelect: () => setRemoving(d.id) }]} />
             </Row>
           ))}
         </Group>
+      )}
+
+      {desktop?.platform === "win32" && !st.devices.some((d) => d.connected || d.lastSeenAt) && (
+        <p className="set-hint">
+          Phone can't connect on the same Wi-Fi? Windows Firewall may be blocking it: when Windows asks, allow Sutra on
+          private networks (or allow it in Windows Security → Firewall &amp; network protection → Allow an app through firewall).
+          Phones that reach this computer through your relay aren't affected.
+        </p>
       )}
 
       <RelayCard st={st} toast={toast} onSaved={setSt} onReady={() => { if (!st.offer) newCode(); }} />
@@ -126,22 +138,33 @@ function PairPanel({ offer, busy, onNew, onCancel }: { offer: NonNullable<Pairin
   const left = Math.max(0, Math.ceil((offer.exp - now) / 1000));
   const expired = left === 0;
 
+  const [copied, setCopied] = useState(false);
+  // Can't scan (no camera, cracked lens)? The same pairing link, pasted on the phone, does the same.
+  const copyLink = async () => { setCopied(await api.copyText(offer.link)); setTimeout(() => setCopied(false), 2500); };
+
   return (
     <div className="set-row pair-panel">
-      <div className={`pair-qr${expired ? " expired" : ""}`} role="img" aria-label="Pairing code" dangerouslySetInnerHTML={{ __html: svg }} />
+      <div className={`pair-qr${expired ? " expired" : ""}`} role="img" aria-label="Pairing code — scan it with the Sutra phone app" dangerouslySetInnerHTML={{ __html: svg }} />
       <div className="grow pair-info">
-        <div className="t">Scan with your phone</div>
-        <div className="d">On your phone, open Sutra → Settings → Your Mac, tap “Scan pairing code” and point the camera at this code.</div>
+        <div className="t">Pair your phone</div>
+        <ol className="pair-steps">
+          <li><span className="rr-n">1</span>Open Sutra on your phone.</li>
+          <li><span className="rr-n">2</span>Go to Settings → Your computer and tap <b>Scan pairing code</b>.</li>
+          <li><span className="rr-n">3</span>Point the camera at this code. The phone shows up below once it's paired.</li>
+        </ol>
         <ul className="pair-routes">
           {offer.routes.map((r) => (
             <li key={r.url}>{r.kind === "lan" ? <>Same Wi-Fi: <span className="set-token">{new URL(r.url).hostname}</span></> : <>From anywhere, through <span className="set-token">{new URL(r.url.replace(/^ws/, "http")).hostname}</span></>}</li>
           ))}
         </ul>
+        <button className="set-disclosure pair-cant" onClick={() => void copyLink()} disabled={expired}>
+          {copied ? "Copied — on the phone tap “Paste link”" : "Can't scan? Copy the pairing link instead"}
+        </button>
         <div className="pair-foot">
-          <span className="set-sub">{expired ? "This code expired" : `Expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`}</span>
+          <span className="set-sub" aria-live="polite">{expired ? "This code expired — make a new one" : `Expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`}</span>
           <div className="actions">
             <button className="btn sm" onClick={onCancel}>Cancel</button>
-            <button className="btn sm" onClick={onNew} disabled={busy}><RefreshCw size={14} /> New code</button>
+            <button className={`btn sm${expired ? " primary" : ""}`} onClick={onNew} disabled={busy}><RefreshCw size={14} /> New code</button>
           </div>
         </div>
       </div>

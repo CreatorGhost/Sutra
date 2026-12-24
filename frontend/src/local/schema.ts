@@ -53,7 +53,42 @@ CREATE TABLE IF NOT EXISTS project_folders(
   path TEXT NOT NULL,
   added_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY(project_id, path));
+-- Which conversations mentioned an entity, so re-extracting a meeting doesn't count it again (and deleting
+-- the meeting can drop an entity nothing else mentions). Older entities have no rows here: their
+-- mention_count was counted before this table existed.
+CREATE TABLE IF NOT EXISTS entity_mentions(
+  entity_id INTEGER NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  PRIMARY KEY(entity_id, conversation_id));
+CREATE INDEX IF NOT EXISTS idx_entity_mentions_conv ON entity_mentions(conversation_id);
+-- Live assist: each "Asked to you" card shown during a recording (the question someone asked the user,
+-- the suggested answer, key points and sources as JSON), kept with the session so the meeting can list
+-- "Questions you were asked" afterwards. dismissed=1: the user waved it away.
+CREATE TABLE IF NOT EXISTS live_assist(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL,
+  at_ms INTEGER NOT NULL,
+  speaker TEXT,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL DEFAULT '',
+  points TEXT NOT NULL DEFAULT '[]',
+  sources TEXT NOT NULL DEFAULT '[]',
+  confidence REAL,
+  dismissed INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
 `;
+
+/** Indexes ensured on every open, after the columns (two use ENSURED columns). Each is created only when
+ *  its table has every column it needs, so an odd prior state can't fail the open. [name, table, columns] */
+const INDEXES_ENSURED: ReadonlyArray<readonly [name: string, table: string, cols: string[]]> = [
+  ["idx_conversations_session", "conversations", ["session_id"]],
+  ["idx_action_source", "action_items", ["source_conversation"]],
+  ["idx_meeting_images_conv", "meeting_images", ["conversation_id"]],
+  ["idx_turns_conv_order", "turns", ["conversation_id", "window_index", "start_ts"]],
+  ["idx_turns_window", "turns", ["session_id", "window_index", "channel"]],
+  ["idx_live_assist_session", "live_assist", ["session_id", "at_ms"]],
+];
+const indexSql = (name: string, table: string, cols: string[]) => `CREATE INDEX IF NOT EXISTS ${name} ON ${table}(${cols.join(", ")});`;
 
 export const MIGRATIONS: Record<number, string> = {
   1: `
@@ -296,7 +331,11 @@ ${TABLES_ENSURED}
 export const ENSURED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, decl: string]> = [
   ["sessions", "kind", "TEXT"],                 // 'meeting' (two-channel, one conversation) | 'ambient'
   ["sessions", "source_app", "TEXT"],           // detected meeting app, e.g. "Google Chrome"
+  ["sessions", "project_id", "INTEGER"],        // the project picked for this recording (with project_chosen=1; NULL = no project)
+  ["sessions", "project_chosen", "INTEGER NOT NULL DEFAULT 0"], // 0 = Auto (Sutra decides after the notes, as before)
   ["turns", "text_clean", "TEXT"],
+  ["turns", "channel", "INTEGER"],              // the ingest's channel: 0 owner mic, 1 call audio, NULL mixed/unknown
+  ["turns", "text_orig", "TEXT"],               // the spoken-language line before English-mode translation (set = translated)
   ["conversations", "status", "TEXT NOT NULL DEFAULT 'pending'"],
   ["conversations", "refined", "INTEGER NOT NULL DEFAULT 0"],
   ["conversations", "is_meeting", "INTEGER NOT NULL DEFAULT 0"],
@@ -306,6 +345,9 @@ export const ENSURED_COLUMNS: ReadonlyArray<readonly [table: string, column: str
   ["conversations", "project_auto", "INTEGER NOT NULL DEFAULT 0"],
   ["conversations", "suggested_project_id", "INTEGER"],
   ["conversations", "uid", "TEXT"],             // stable id across devices (a phone meeting saved on the Mac too)
+  ["conversations", "fail_reason", "TEXT"],     // why the notes failed last time (NULL once they succeed)
+  ["conversations", "fail_count", "INTEGER NOT NULL DEFAULT 0"],
+  ["conversations", "last_attempt_at", "TEXT"],
   ["memories", "subtitle", "TEXT"],
   ["memories", "open_questions", "TEXT NOT NULL DEFAULT '[]'"],
   ["projects", "code_access", "INTEGER NOT NULL DEFAULT 1"], // Ask may read the project's linked folders
@@ -329,6 +371,10 @@ export async function ensureSchema(d: EnsureDriver): Promise<void> {
     await d.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl};`);
     cols.add(column);
   }
+  for (const [name, table, cols] of INDEXES_ENSURED) {
+    const have = new Set((await d.columns(table)).map((c) => c.toLowerCase()));
+    if (cols.every((c) => have.has(c))) await d.exec(indexSql(name, table, cols));
+  }
 }
 
 /** Synchronous twin of ensureSchema for the better-sqlite3 desktop adapter (its driver is sync). */
@@ -338,5 +384,9 @@ export function ensureSchemaSync(d: { exec(sql: string): void; columns(table: st
     const cols = d.columns(table);
     if (!cols.length || cols.some((c) => c.toLowerCase() === column)) continue; // missing table: nothing to extend
     d.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl};`);
+  }
+  for (const [name, table, cols] of INDEXES_ENSURED) {
+    const have = new Set(d.columns(table).map((c) => c.toLowerCase()));
+    if (cols.every((c) => have.has(c))) d.exec(indexSql(name, table, cols));
   }
 }

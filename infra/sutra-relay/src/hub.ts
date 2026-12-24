@@ -41,12 +41,17 @@ export interface RelayContext<S extends RelaySocket> {
 }
 
 type Attachment =
-  | { role: "host"; replaced?: true }
+  /** `seen`: when the Mac last pinged (ms epoch). Missing on sockets from an older relay: treated as live. */
+  | { role: "host"; replaced?: true; seen?: number }
   | { role: "phone"; stream: number; closed?: true };
 
 const HOST_TAG = "host";
 const PHONE_TAG = "phone";
 const streamTag = (stream: number) => `phone:${stream}`;
+/** The Mac pings every 20 s. A host socket silent for longer than this is half-open (the Mac slept or
+ *  lost its network without a close): phones are told "offline" at once instead of waiting out a
+ *  handshake timeout. */
+export const HOST_STALE_MS = 50_000;
 /** Stream ids run 1 to 2^32 - 1; 0 is the link itself (PING/PONG). */
 const MAX_STREAM_ID = 0xffff_ffff;
 
@@ -81,7 +86,7 @@ export class RelayHub<S extends RelaySocket> {
   private nextStream: number;
 
   /** `storedNext`: what saveNextStream last persisted (undefined for a brand-new relay). */
-  constructor(private readonly ctx: RelayContext<S>, storedNext: number | undefined) {
+  constructor(private readonly ctx: RelayContext<S>, storedNext: number | undefined, private readonly now: () => number = Date.now) {
     let next = storedNext ?? 1;
     // Belt and braces: never hand out an id a surviving phone socket already holds.
     for (const ws of ctx.sockets(PHONE_TAG)) {
@@ -129,12 +134,18 @@ export class RelayHub<S extends RelaySocket> {
     // The phones' streams belonged to the old connection; the new one knows nothing of them.
     this.closeAllPhones();
     this.ctx.accept(ws, [HOST_TAG]);
-    ws.serializeAttachment({ role: "host" } satisfies Attachment);
+    ws.serializeAttachment({ role: "host", seen: this.now() } satisfies Attachment);
+  }
+
+  /** The host socket has pinged recently enough to be trusted with a phone. */
+  private hostAlive(host: S): boolean {
+    const a = attachmentOf(host);
+    return a?.role !== "host" || a.seen === undefined || this.now() - a.seen <= HOST_STALE_MS;
   }
 
   acceptPhone(ws: S): void {
     const host = this.host();
-    if (!host) { this.ctx.refuse(ws, CLOSE.MAC_OFFLINE.code, CLOSE.MAC_OFFLINE.reason); return; }
+    if (!host || !this.hostAlive(host)) { this.ctx.refuse(ws, CLOSE.MAC_OFFLINE.code, CLOSE.MAC_OFFLINE.reason); return; }
     if (this.livePhones().length >= RELAY_MAX_STREAMS) { this.ctx.refuse(ws, CLOSE.TOO_MANY.code, CLOSE.TOO_MANY.reason); return; }
     const stream = this.allocateStream();
     this.ctx.accept(ws, [PHONE_TAG, streamTag(stream)]);
@@ -163,6 +174,7 @@ export class RelayHub<S extends RelaySocket> {
     if (!f) return;
     switch (f.op) {
       case RELAY_OP.PING:
+        host.serializeAttachment({ role: "host", seen: this.now() } satisfies Attachment);
         safeSend(host, encodeRelayFrame(RELAY_OP.PONG, f.stream, f.payload));
         return;
       case RELAY_OP.TEXT:

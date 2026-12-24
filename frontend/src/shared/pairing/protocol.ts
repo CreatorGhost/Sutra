@@ -18,8 +18,9 @@ const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"; // no 0/O/1/I — easy
 export const PAIR_MAX_ATTEMPTS = 8;
 
 /** Audio and other large payloads move in chunks small enough for the relay (Durable Object WebSocket
- *  messages are capped at 1 MiB; a 192 KiB chunk is ~256 KiB base64 inside its sealed frame). */
-export const BLOB_CHUNK_BYTES = 192 * 1024;
+ *  messages are capped at 1 MiB and the relay forwards ≤ 900 KiB; a 512 KiB chunk is ~683 KiB base64
+ *  inside its sealed frame). Older Macs accept any chunk size, so this can change freely. */
+export const BLOB_CHUNK_BYTES = 512 * 1024;
 export const MAX_BLOB_BYTES = 64 * 1024 * 1024;
 /** Default LAN port of the Mac's pairing server (falls back to a free port when taken). */
 export const DEFAULT_PAIR_PORT = 47321;
@@ -153,8 +154,14 @@ export interface Methods {
   "host.info": { p: Record<string, never>; r: HostInfo };
   /** Upload one chunk of a blob; chunks of one blob arrive in order (`seq` from 0). */
   "blob.put": { p: { id: string; seq: number; last: boolean; data: string /* base64url */ }; r: { received: number } };
-  /** Transcribe + diarize an uploaded blob on the Mac (any audio the Mac's browser engine decodes). */
-  "stt.transcribe": { p: { blobId: string; mime: string; filename: string; opts?: Record<string, unknown> }; r: unknown /* Transcription & { translated?: boolean } */ };
+  /** Transcribe + diarize an uploaded blob on the Mac (any audio the Mac's browser engine decodes).
+   *  `jobId` (newer phones; a hash of the audio) makes a retry idempotent: a Mac that is already working
+   *  on, or recently finished, that job answers from it instead of transcribing again — then `blobId`
+   *  may name nothing. Older Macs ignore it. */
+  "stt.transcribe": { p: { blobId: string; mime: string; filename: string; opts?: Record<string, unknown>; jobId?: string }; r: unknown /* Transcription & { translated?: boolean } */ };
+  /** Newer Macs: where a transcription job stands, so a phone that lost the link can collect the result
+   *  without uploading the audio again. Older Macs answer "Unknown request." */
+  "stt.result": { p: { jobId: string }; r: SttJobState };
   /** Run a text job through the Mac's AI engine (Provider.extract/chat/translate/refine/rerank). */
   "ai.call": { p: { fn: AiFn; args: unknown[]; engine?: AgentId | null; model?: string | null }; r: unknown };
   /** Save a finished phone meeting on the Mac too (idempotent by the bundle's uid). A bundle too big
@@ -162,8 +169,11 @@ export interface Methods {
   "meetings.put": { p: { bundle: unknown } | { blobId: string }; r: { conversationId: number; created: boolean } };
 }
 export type Method = keyof Methods;
+export type SttJobState = { state: "running" } | { state: "done"; result: unknown } | { state: "unknown" };
+/** Ids phones use for blobs and jobs (base64url, as BlobAssembler accepts). */
+export const isJobId = (v: unknown): v is string => typeof v === "string" && /^[\w-]{8,64}$/.test(v);
 export type AiFn = "extract" | "chat" | "translate" | "refine" | "rerank";
 export const AI_FNS: readonly AiFn[] = ["extract", "chat", "translate", "refine", "rerank"];
 
 export const isMethod = (m: unknown): m is Method =>
-  m === "ping" || m === "host.info" || m === "blob.put" || m === "stt.transcribe" || m === "ai.call" || m === "meetings.put";
+  m === "ping" || m === "host.info" || m === "blob.put" || m === "stt.transcribe" || m === "stt.result" || m === "ai.call" || m === "meetings.put";

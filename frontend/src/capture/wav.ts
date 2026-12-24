@@ -3,8 +3,8 @@
 // A completed two-channel CaptureWindow (interleaved linear16 PCM, mic→ch0 "Me", system→ch1 remotes;
 // see stereoCore.ts / CaptureProvider.ts) is wrapped into a minimal canonical WAV in-flight, purely so
 // it can ride the EXISTING multipart /transcribe upload (api.ingestWindow → provider.transcribeDiarize).
-// The blob exists only for that single in-flight request and is never written to disk/IndexedDB/sql.js
-// — same audio-never-persisted invariant as the rest of the pipeline.
+// The blob itself is never written to IndexedDB/sql.js. On the desktop the same bytes are kept in the
+// encrypted pending-audio spool (electron/audioSpool.ts) until they're transcribed, then deleted.
 //
 // PURE: no DOM, no Web Audio, no storage. Unit-tested by parsing the 44-byte header back (wav.test.ts).
 
@@ -46,7 +46,7 @@ export function pcm16ToWav(pcm: Int16Array, sampleRate: number, channels: number
   return buf;
 }
 
-/** Wrap a CaptureWindow's stereo PCM into an `audio/wav` Blob (in-flight only — never stored). */
+/** Wrap PCM into an `audio/wav` Blob (kept only until it's transcribed — see uploader.ts). */
 export function windowToWavBlob(pcm: Int16Array, sampleRate: number, channels: number): Blob {
   return new Blob([pcm16ToWav(pcm, sampleRate, channels)], { type: "audio/wav" });
 }

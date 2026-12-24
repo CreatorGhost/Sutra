@@ -3,6 +3,7 @@ import { Moon, ShieldCheck, Sun } from "lucide-react";
 import { api } from "../../local/sutra";
 import { LANGS, type Lang } from "../../providers";
 import { desktop, type DesktopPrefs } from "../../desktop/bridge";
+import { pairingActive } from "../../pairing/model";
 import { applyTheme, readTheme, type ThemeChoice } from "../theme";
 import { notifyDataChanged } from "../events";
 import { Group, Row, SwitchRow, type SectionProps } from "./kit";
@@ -80,13 +81,16 @@ export function GeneralSection({ settings, put }: SectionProps) {
           <SwitchRow title="Stop when the call ends" desc="Finish the recording and write notes automatically."
             checked={prefs.autoStop} onChange={(v) => void putPrefs({ autoStop: v })} />
           <SwitchRow title="Take screenshots during meetings"
-            desc="Sutra saves the screen when it changes (a new slide, code, a doc) and keeps the audio, encrypted on this Mac. Your AI engine sees them with the transcript to write better notes and keeps the screenshots that matter. The rest is deleted when you confirm the notes, or after 7 days."
+            desc="Sutra saves the screen when it changes (a new slide, code, a doc) and keeps the audio, encrypted on this computer. Your AI engine sees them with the transcript to write better notes and keeps the screenshots that matter. The rest is deleted when you confirm the notes, or after 7 days."
             checked={!!prefs.captureScreen} onChange={(v) => void putPrefs({ captureScreen: v })} />
+          {perms && (
+            <PermRow label="Microphone" status={perms.microphone}
+              hint={desktop.platform === "win32" ? "Windows Settings → Privacy & security → Microphone: let desktop apps use your microphone." : undefined}
+              action={desktop.platform === "win32" ? "Open settings…" : "Allow…"}
+              onGrant={() => void desktop!.permissions.request("microphone").catch(() => false).then(() => desktop!.permissions.get().then(setPerms)).catch(() => {})} />
+          )}
           {perms && desktop.platform === "darwin" && (
-            <>
-              <PermRow label="Microphone" status={perms.microphone} onGrant={() => void desktop!.permissions.request("microphone").then(() => desktop!.permissions.get().then(setPerms))} />
-              <PermRow label="Screen & system audio" hint="Needed to hear the other people on the call and to spot meeting windows." status={perms.screen} onGrant={() => void desktop!.permissions.request("screen")} />
-            </>
+            <PermRow label="Screen & system audio" hint="Needed to hear the other people on the call and to spot meeting windows." status={perms.screen} onGrant={() => void desktop!.permissions.request("screen").catch(() => false)} />
           )}
         </Group>
       )}
@@ -103,16 +107,20 @@ export function GeneralSection({ settings, put }: SectionProps) {
       </Group>
 
       <p className="faint" style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, margin: "20px 2px 0" }}>
-        <ShieldCheck size={14} /> Audio is transcribed in-flight and never stored. Notes live on this device.
+        <ShieldCheck size={14} /> {desktop
+          ? "Audio is kept encrypted on this computer only until it's transcribed, then deleted. Notes live on this device."
+          : pairingActive(settings)
+            ? "Audio is kept encrypted on this phone only until your computer transcribes it, then deleted. Notes live on this device."
+            : "Audio is transcribed in-flight and never stored. Notes live on this device."}
       </p>
     </>
   );
 }
 
-function PermRow({ label, hint, status, onGrant }: { label: string; hint?: string; status: string; onGrant: () => void }) {
+function PermRow({ label, hint, status, onGrant, action = "Allow…" }: { label: string; hint?: string; status: string; onGrant: () => void; action?: string }) {
   return (
     <Row title={label} desc={hint}>
-      {status === "granted" ? <span className="muted" style={{ fontSize: 13 }}>Allowed</span> : <button className="btn" onClick={onGrant}>Allow…</button>}
+      {status === "granted" ? <span className="muted" style={{ fontSize: 13 }}>Allowed</span> : <button className="btn" onClick={onGrant}>{action}</button>}
     </Row>
   );
 }

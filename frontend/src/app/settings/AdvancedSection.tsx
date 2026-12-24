@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Download, Trash2 } from "lucide-react";
 import { api } from "../../local/sutra";
 import { friendlyError } from "../ui";
+import { PendingAudioPanel } from "../PendingAudio";
 import { Group, Row, SwitchRow, type SectionProps } from "./kit";
 
 // Only the knobs the pipeline still reads: auto_minutes (extraction/people), rerank +
@@ -38,6 +39,8 @@ export function AdvancedSection({ settings, put, toast }: SectionProps) {
 
   return (
     <>
+      {/* Desktop: audio still waiting to be transcribed, across meetings (hidden when there's none). */}
+      <PendingAudioPanel />
       <Group label="Meetings">
         <SwitchRow title="Write minutes automatically" desc="When a recording is a meeting, Sutra writes formal minutes too. You can always make them by hand."
           checked={settings["auto_minutes"] !== false} onChange={(v) => void put({ auto_minutes: v })} />

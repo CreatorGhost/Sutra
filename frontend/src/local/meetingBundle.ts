@@ -270,7 +270,7 @@ export async function importMeetingBundle(raw: unknown): Promise<{ conversationI
   if (!existing && b.graph) {
     const byName = new Map<string, number>();
     for (const e of b.graph.entities) {
-      const id = await upsertEntity(e.type, e.name, e.description, null);
+      const id = await upsertEntity(e.type, e.name, e.description, null, cid);
       if (id && !byName.has(e.name.toLowerCase())) byName.set(e.name.toLowerCase(), id);
     }
     for (const e of b.graph.edges) {

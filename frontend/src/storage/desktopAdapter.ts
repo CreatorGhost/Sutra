@@ -20,7 +20,7 @@
 // process) as openOptions.key; this module only applies it — it does not invent a storage location,
 // keeping the single-source-of-truth invariant intact.
 import { runMigrations, type MigrateDriver } from "./migrate";
-import type { RunResult, StorageProvider } from "./StorageProvider";
+import type { BatchStatement, RunResult, StorageProvider } from "./StorageProvider";
 
 /** The slice of the better-sqlite3 Database surface this adapter uses. Declared structurally so the
  *  module needs no @types/better-sqlite3 dependency and the unit test can pass a real instance. */
@@ -32,6 +32,8 @@ export interface BetterSqliteDb {
   exec(sql: string): void;
   pragma(source: string, options?: { simple?: boolean }): any;
   close(): void;
+  /** better-sqlite3's transaction wrapper (BEGIN … COMMIT, ROLLBACK on throw). Optional for fakes. */
+  transaction?<F extends (...args: any[]) => any>(fn: F): F;
 }
 
 /** Constructor shape of the `better-sqlite3(-multiple-ciphers)` default export. */
@@ -76,6 +78,16 @@ export function openDesktopStorage(options: DesktopStorageOptions): StorageProvi
     db.pragma(`key='${options.key.replace(/'/g, "''")}'`);
   }
   db.pragma("foreign_keys = ON");
+  // WAL: readers don't block the writer and a commit is one sequential append instead of a rewrite +
+  // fsync of the main file; NORMAL is crash-safe under WAL (a power cut can lose the last commits, never
+  // corrupt). SQLCipher encrypts the -wal file too. busy_timeout: wait out a checkpoint instead of
+  // failing with SQLITE_BUSY. Backup/restore go through SQL, never by copying the file, so the -wal/-shm
+  // side files don't matter to them; close() checkpoints so sutra.db alone is complete after a quit.
+  if (options.filename !== ":memory:") {
+    db.pragma("journal_mode = WAL");
+    db.pragma("synchronous = NORMAL");
+  }
+  db.pragma("busy_timeout = 5000");
 
   const driver: MigrateDriver = {
     exec: (sql) => db.exec(sql),
@@ -109,6 +121,20 @@ export function adapt(db: BetterSqliteDb): StorageProvider {
     },
     async persist(): Promise<void> {
       // better-sqlite3 writes are durable on commit; nothing to flush (mirrors db.ts's native no-op).
+    },
+    async batch(statements: BatchStatement[]): Promise<{ changes: number }> {
+      let changes = 0;
+      const all = () => { for (const s of statements) changes += db.prepare(s.sql).run(...safe(s.params ?? [])).changes; };
+      if (db.transaction) db.transaction(all)();
+      else {
+        db.exec("BEGIN IMMEDIATE");
+        try { all(); db.exec("COMMIT"); } catch (e) { try { db.exec("ROLLBACK"); } catch { /* already ended */ } changes = 0; throw e; }
+      }
+      return { changes };
+    },
+    async close(): Promise<void> {
+      try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch { /* not in WAL / already closed */ }
+      try { db.close(); } catch { /* already closed */ }
     },
   };
 }

@@ -130,7 +130,8 @@ export const SPEECH_MODELS: SpeechModel[] = [...SHERPA_MODELS, ...WHISPER_CPP_MO
 const SHA256: Record<string, string> = {
   "silero_vad.onnx": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
   "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2": "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488",
-  "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+  // Re-uploaded upstream on 2026-11-19 (was 1a331345…); this is GitHub's published digest of the current file.
+  "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx": "f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498",
   "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2": "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96",
   "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2": "157c157bc51155e03e37d2466522a3a737dd9c72bb25f36eb18912964161e1ad",
   "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2": "5793d0fd397c5778d2cf2126994d58e9d56b1be7c04d13c7a15bb1b4eafb16bf",
@@ -143,6 +144,19 @@ const SHA256: Record<string, string> = {
   "ggml-small.bin": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
   "ggml-base.en.bin": "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
 };
+/** PURE: where a download's current SHA-256 is published — a GitHub release asset's `digest`, or a Hugging
+ *  Face file's LFS id — so a file upstream re-uploads still verifies. null: not one of those hosts. */
+export function digestSource(url: string):
+  | { kind: "github"; api: string; name: string }
+  | { kind: "hf"; api: string; path: string }
+  | null {
+  const gh = url.match(/^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/releases\/download\/([^/?#]+)\/([^/?#]+)$/);
+  if (gh) return { kind: "github", api: `https://api.github.com/repos/${gh[1]}/${gh[2]}/releases/tags/${gh[3]}`, name: decodeURIComponent(gh[4]) };
+  const hf = url.match(/^https:\/\/huggingface\.co\/([\w.-]+\/[\w.-]+)\/resolve\/([^/?#]+)\/([^?#]+)$/);
+  if (hf) return { kind: "hf", api: `https://huggingface.co/api/models/${hf[1]}/paths-info/${hf[2]}`, path: decodeURIComponent(hf[3]) };
+  return null;
+}
+
 for (const m of [SPEAKER_PACK, ...SPEECH_MODELS]) {
   m.assets = m.assets.map((a) => (a.sha256 ? a : { ...a, sha256: SHA256[a.url.split("/").pop()!] }));
 }

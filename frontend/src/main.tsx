@@ -13,6 +13,8 @@ import { desktop } from "./desktop/bridge";
 applyTheme();
 if (desktop?.platform === "darwin") document.documentElement.classList.add("mac-desktop");
 else if (desktop) document.documentElement.classList.add("win-desktop");
+// Phone app: `.native` plus `.platform-android` / `.platform-ios` for touch-only and per-OS CSS.
+if (Capacitor.isNativePlatform()) document.documentElement.classList.add("native", `platform-${Capacitor.getPlatform()}`);
 
 const view = new URLSearchParams(window.location.search).get("view");
 const root = ReactDOM.createRoot(document.getElementById("root")!);

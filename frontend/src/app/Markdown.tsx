@@ -6,6 +6,7 @@
 // transcript) and "[img:7]" (a kept screenshot) — become chips when a CiteContext is given.
 import { createContext, Fragment, useContext, type ReactNode } from "react";
 import { Camera } from "lucide-react";
+import { revealLabel } from "./platform";
 
 /** What a citation chip needs from the page it's on. Unknown screenshots stay plain text. */
 export interface Cites {
@@ -148,7 +149,7 @@ export function inline(text: string, onPath?: (path: string) => void, key = "i")
     if (m[2] != null) {
       const code = m[2].trim();
       push(onPath && PATHLIKE.test(code)
-        ? <button type="button" className="md-path" title="Show in Finder" onClick={() => onPath(code)}>{code}</button>
+        ? <button type="button" className="md-path" title={revealLabel()} onClick={() => onPath(code)}>{code}</button>
         : <code>{code}</code>);
     } else if (m[3] != null || m[4] != null) push(<strong>{inline(m[3] ?? m[4], onPath, `${key}${n}b`)}</strong>);
     else if (m[5] != null) push(<del>{inline(m[5], onPath, `${key}${n}s`)}</del>);

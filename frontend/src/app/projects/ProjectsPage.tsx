@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, FolderClosed, Loader2, Plus } from "lucide-react";
+import { ArrowLeft, FolderClosed, Loader2, Plus, Waypoints } from "lucide-react";
+import { EmptyState, PageHeader, Skeleton } from "../ui/kit";
 import { api } from "../../local/sutra";
 import { PROJECT_LABEL } from "../../local/repo";
 import { useDataVersion } from "../events";
@@ -39,28 +40,25 @@ export function ProjectsPage() {
       </div>
       <div className="scroll">
         <div className="doc">
-          <div className="page-head">
-            <h1>{PROJECT_LABEL}</h1>
-            {!!projects?.length && ( /* empty: the empty state has its own button */
-              <button className="btn" onClick={() => void create()} disabled={busy}>
-                {busy ? <Loader2 size={15} className="spin" /> : <Plus size={15} />} New project
-              </button>
-            )}
-          </div>
-          <p className="m-sub">A project's brief and glossary help Sutra spell names and terms right, and fix mishearings in transcripts and notes.</p>
+          <PageHeader title={PROJECT_LABEL}
+            meta={<span>A project's brief and glossary help Sutra spell names and terms right, and fix mishearings in transcripts and notes.</span>}
+            actions={<>
+              <button className="btn sm" onClick={() => nav("/graph")} title="Everything Sutra has connected, as a map"><Waypoints size={13} /> Graph</button>
+              {!!projects?.length && ( /* empty: the empty state has its own button */
+                <button className="btn sm primary" onClick={() => void create()} disabled={busy}>
+                  {busy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />} New project
+                </button>
+              )}
+            </>} />
           {error && <div className="notice err"><div className="grow">{error}</div></div>}
 
           {projects === null ? (
-            [0, 1, 2].map((i) => <div key={i} className="skel" style={{ height: 64, margin: "14px 0" }} />)
+            <Skeleton lines={3} height={64} widths={[100]} />
           ) : projects.length === 0 ? (
-            <div className="center" style={{ paddingTop: 60 }}>
-              <div>
-                <div className="hero-mark"><FolderClosed size={24} /></div>
-                <p className="hero-title">No projects yet</p>
-                <p className="hero-text">Group meetings by project, and teach Sutra the people and words that come up in them.</p>
-                <button className="btn primary" onClick={() => void create()} disabled={busy}><Plus size={15} /> New project</button>
-              </div>
-            </div>
+            <EmptyState icon={FolderClosed} title="No projects yet"
+              action={<button className="btn primary" onClick={() => void create()} disabled={busy}><Plus size={14} /> New project</button>}>
+              Group meetings by project, and teach Sutra the people and words that come up in them. You can pick the project before you record.
+            </EmptyState>
           ) : (
             <div className="plist">
               {projects.map((p) => {

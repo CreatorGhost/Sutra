@@ -1,5 +1,5 @@
 // Parsers for the AI-engine probes (`--version`, sign-in status, model lists). Pure so they're unit-tested;
-// electron/engines.ts runs the commands. The Cursor/Grok/Droid/Command Code parsers are ported from
+// electron/engines.ts runs the commands. The OpenCode parsers are written here against opencode 1.19. The Cursor/Grok/Droid/Command Code parsers are ported from
 // ViewCode (github.com/CreatorGhost/viewcode, T3 Code fork, MIT, © T3 Tools Inc.: parseCursorAboutOutput,
 // parseGrokModelsCliOutput, parseDroidModelList, parseCommandCodeStatus, parseCommandCodeModelList).
 
@@ -153,6 +153,135 @@ export function parseCommandCodeModelList(out: string): ModelsProbe {
     if (/\(default\)\s*$/.test(row[2])) defaultModel = row[1];
   }
   return { models, defaultModel };
+}
+
+/** `opencode auth list` (alias `providers list`): a "Credentials <path>" box listing `●  OpenAI oauth` /
+ *  `●  Google api` rows, then an "Environment" box listing `●  OpenAI OPENAI_API_KEY` rows — box-drawing
+ *  characters and ANSI colours included. `oauth` is a subscription sign-in, `api` an API key. */
+export function parseOpencodeAuthList(out: string): { credentials: { provider: string; type: string }[]; env: { provider: string; variable: string }[] } {
+  const credentials: { provider: string; type: string }[] = [];
+  const env: { provider: string; variable: string }[] = [];
+  let section: "credentials" | "env" | null = null;
+  for (const raw of out.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").split(/\r?\n/)) {
+    const line = raw.replace(/^[\s│┌└├─┃┏┗•●◆◇*|]+/u, "").trim();
+    if (!line) continue;
+    if (/^credentials\b/i.test(line)) { section = "credentials"; continue; }
+    if (/^environment\b/i.test(line)) { section = "env"; continue; }
+    if (/^\d+\s+(credentials?|environment variables?)\b/i.test(line)) continue; // "4 credentials" footers
+    if (!/[●•◆*]/u.test(raw)) continue; // only the bulleted rows are entries
+    const m = /^(.+?)\s+(\S+)$/.exec(line);
+    if (!m || !section) continue;
+    if (section === "credentials") credentials.push({ provider: m[1].trim(), type: m[2].toLowerCase() });
+    else env.push({ provider: m[1].trim(), variable: m[2] });
+  }
+  return { credentials, env };
+}
+
+/** OpenCode's sign-in summary. Its free `opencode/*` models need no credential, so none at all is
+ *  "unknown" (null), not signed out. */
+export function opencodeAuth(list: ReturnType<typeof parseOpencodeAuthList>): AuthProbe & { hint: string | null } {
+  const kinds = new Map<string, Set<string>>();
+  const add = (provider: string, kind: string) => { const k = kinds.get(provider) ?? new Set(); k.add(kind); kinds.set(provider, k); };
+  for (const c of list.credentials) add(c.provider, c.type === "oauth" ? "subscription" : c.type === "api" ? "API key" : c.type);
+  for (const e of list.env) add(e.provider, "API key");
+  if (!kinds.size) {
+    return { signedIn: null, account: null, hint: "No provider signed in — OpenCode's free models still work. Run `opencode auth login` to use your own subscription or API key." };
+  }
+  const account = [...kinds].map(([p, k]) => `${p} (${[...k].join(", ")})`).join(" · ");
+  return { signedIn: true, account: account.length > 120 ? `${account.slice(0, 117)}…` : account, hint: null };
+}
+
+const providerKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/** `opencode models`: one `provider/model` per line, already limited to providers OpenCode can use
+ *  (signed in, an API key in the environment, configured, or its own free ones). Providers with a
+ *  subscription sign-in come first, then API keys, then the rest; each provider and the whole list are
+ *  capped (OpenRouter alone lists hundreds). Any other id can still be typed in. */
+export function parseOpencodeModels(out: string, list: ReturnType<typeof parseOpencodeAuthList> = { credentials: [], env: [] }, caps = { perProvider: 40, total: 200 }): string[] {
+  const rank = (provider: string) => {
+    const k = providerKey(provider);
+    const matches = (name: string) => { const n = providerKey(name); return !!n && (n === k || n.startsWith(k) || k.startsWith(n)); };
+    if (list.credentials.some((c) => c.type === "oauth" && matches(c.provider))) return 0;
+    if (list.credentials.some((c) => matches(c.provider)) || list.env.some((e) => matches(e.provider))) return 1;
+    return provider === "opencode" ? 2 : 3;
+  };
+  const byProvider = new Map<string, string[]>();
+  for (const raw of out.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").split(/\r?\n/)) {
+    const id = raw.trim();
+    if (!/^[\w.@-]+\/\S+$/.test(id)) continue;
+    const provider = id.slice(0, id.indexOf("/"));
+    const ids = byProvider.get(provider) ?? [];
+    if (!ids.includes(id) && ids.length < caps.perProvider) ids.push(id);
+    byProvider.set(provider, ids);
+  }
+  return [...byProvider].map(([p, ids], i) => ({ ids, r: rank(p), i })).sort((a, b) => a.r - b.r || a.i - b.i).flatMap((g) => g.ids).slice(0, caps.total);
+}
+
+/** MCP server names from `opencode debug config` (the user's resolved config, JSON) — only the names, so
+ *  each run can switch them off. */
+export function parseOpencodeMcpNames(out: string): string[] {
+  try {
+    const mcp = JSON.parse(out.slice(out.indexOf("{")))?.mcp;
+    return mcp && typeof mcp === "object" && !Array.isArray(mcp) ? Object.keys(mcp).filter((k) => /^[\w.@:-]{1,100}$/.test(k)) : [];
+  } catch {
+    return [];
+  }
+}
+
+// ---- Antigravity (`agy`), written against 1.5.28 ----
+
+/** "1.5.28" ≥ "1.5.28"; false when the version can't be read. */
+export function versionAtLeast(version: string | null, min: string): boolean {
+  const v = /(\d+)\.(\d+)\.(\d+)/.exec(version ?? "");
+  if (!v) return false;
+  const m = min.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (Number(v[i + 1]) !== m[i]) return Number(v[i + 1]) > m[i];
+  return true;
+}
+
+/** `agy login --status` (1.5.28+): "Signed in as you@example.com (Google OAuth)." and exit 0, exit 1 when
+ *  signed out. */
+export function parseAntigravityLoginStatus(out: string, code: number | null): AuthProbe {
+  const m = /signed in as\s+(\S+?)(?:\s+\([^)]*\))?\.?\s*$/im.exec(out);
+  if (code === 0 && m) return { signedIn: true, account: m[1] };
+  if (code === 1) return { signedIn: false, account: null };
+  return { signedIn: null, account: null };
+}
+
+/** `agy models`: `<id>\t<display name>` per line ("Fetching available models..." goes to stderr). */
+export function parseAntigravityModels(out: string): ModelsProbe & { modelNames: Record<string, string> } {
+  const models: string[] = [];
+  const modelNames: Record<string, string> = {};
+  for (const line of out.split(/\r?\n/)) {
+    const row = /^([\w.:@\/-]+)(?:\t+|\s{2,})(.+)$/.exec(line.trim());
+    if (!row || models.includes(row[1])) continue;
+    models.push(row[1]);
+    modelNames[row[1]] = row[2].trim();
+  }
+  return { models, defaultModel: null, modelNames };
+}
+
+/** `agy usage --json`: {status, command: {data: {groups: [{buckets: [{window: "5h"|"weekly",
+ *  remaining_fraction}]}]}}} → "Quota left: 99% (5h), 98% (week)" (the lowest per window across model
+ *  groups; a bucket without remaining_fraction is skipped), plus what it says about the sign-in. */
+export function parseAntigravityUsage(out: string): { quota: string | null; signedIn: boolean | null } {
+  const env = jsonLines(out).find((o) => o && typeof o === "object" && typeof o.status === "string");
+  if (!env) return { quota: null, signedIn: /authentication required|not signed in|unauthenticated/i.test(out) ? false : null };
+  if (env.status !== "SUCCESS") {
+    return { quota: null, signedIn: /authentication required|not signed in|unauthenticated|sign in/i.test(String(env.error ?? "")) ? false : null };
+  }
+  const low = new Map<string, number>();
+  for (const g of env.command?.data?.groups ?? []) {
+    for (const b of g?.buckets ?? []) {
+      const f = Number(b?.remaining_fraction);
+      const w = String(b?.window ?? "");
+      if (!w || !Number.isFinite(f)) continue;
+      low.set(w, Math.min(low.get(w) ?? 1, Math.max(0, f)));
+    }
+  }
+  const order = (w: string) => (w === "5h" ? 0 : w === "weekly" ? 1 : 2);
+  const parts = [...low].sort((a, b) => order(a[0]) - order(b[0])).map(([w, f]) => `${Math.floor(f * 100)}% (${w === "weekly" ? "week" : w})`);
+  return { quota: parts.length ? `Quota left: ${parts.join(", ")}` : null, signedIn: true };
 }
 
 /** Models an ACP session advertises: Cursor's `cursor/list_available_models` ({models:[{value,name}]}),

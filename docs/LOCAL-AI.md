@@ -6,7 +6,7 @@ Choose the engines in **Settings → Intelligence** (first launch asks the same 
 | Job | How it runs on desktop |
 |---|---|
 | **Transcription + speakers** | Always on this computer: sherpa-onnx in an Electron utility process, with a model picked for your machine (default **Qwen3-ASR 0.6B**). whisper.cpp is an optional extra engine. |
-| **Notes, minutes, clean-up, translation, Ask** | The agent CLI you already pay for: **Claude Code**, **Codex**, **Cursor Agent**, **Gemini CLI**, **Grok**, **Droid** or **Command Code**. No API keys. |
+| **Notes, minutes, clean-up, translation, Ask** | The agent CLI you already pay for: **Claude Code**, **Codex**, **Cursor Agent**, **Gemini CLI**, **Grok**, **Droid**, **Command Code**, **OpenCode** or **Antigravity** (`agy`, for a Google AI plan). No API keys. |
 
 On the phone/web app (no agent CLIs there) both run through the Sutra cloud — or, when the phone is
 paired with your Mac, through the Mac (see `docs/RELAY.md`).
@@ -51,9 +51,43 @@ expected JSON schema, with one retry.
 | Codex | `codex exec --skip-git-repo-check --ephemeral -s read-only -o <file> [--output-schema <file>] [-m M] -` | enforced by the CLI |
 | Gemini CLI | `gemini -p "" --output-format json --approval-mode plan --skip-trust [-m M]` | schema in the prompt, validated |
 | Command Code | `command-code -p --output-format json --skip-onboarding --no-auto-update --no-session [--model M]` | schema in the prompt, validated |
+| OpenCode | `opencode run --format json --pure --agent build --title Sutra [-m provider/model]`, prompt on stdin, with `OPENCODE_PERMISSION` / `OPENCODE_CONFIG_CONTENT` denying every tool (see below) | schema in the prompt, validated |
+| Antigravity | `agy --input-format stream-json --output-format stream-json --sandbox --disable-slash-commands --settings <read-only JSON, see below> [--model M] [--json-schema <file>]`, the prompt on stdin as one `{"event":"user",…}` line | enforced by the CLI |
 | Cursor Agent | **ACP**: `cursor-agent acp` → `initialize` → `authenticate cursor_login` → `session/new` → mode `ask` → model → `session/prompt` | schema in the prompt, validated |
 | Grok | **ACP**: `grok agent --no-leader [-m M] stdio` | schema in the prompt, validated |
 | Droid | **ACP**: `droid exec --output-format acp` | schema in the prompt, validated |
+
+**OpenCode stays read-only.** The user's own OpenCode config may allow edits and shell commands, so every
+run carries its own permissions merged over it: `OPENCODE_CONFIG_CONTENT` denies `edit`/`write`/`bash`/
+`webfetch`, pins the built-in `build` agent's permissions, turns sharing and auto-update off and switches
+the user's MCP servers off by name; `OPENCODE_PERMISSION`, applied after every config file, ends in
+`"*": "deny"` (OpenCode takes the last matching rule). `--pure` skips external plugins, and
+`OPENCODE_DISABLE_PROJECT_CONFIG` / `OPENCODE_DISABLE_CLAUDE_CODE` keep stray `opencode.json` files and
+`~/.claude` instructions out. Never `--auto`: anything it asks for is auto-rejected. No provider signed in
+is "unknown", not signed out — OpenCode's free `opencode/*` models need no account.
+
+**Antigravity stays read-only.** `agy -p` only takes the prompt as an argument (too long for Linux's
+128 KB argument or Windows' 32K command line), so Sutra uses its stream-json input on stdin; the run ends
+when stdin closes. Headless runs otherwise start in Auto mode (edits and safe commands without asking), so
+`--settings` (merged over the user's settings.json) pins the default mode (`agentMode: ""`, which asks — and
+in a headless run refuses — before any edit or command), puts a saved "always proceed" back to
+`request-review`, and denies `command(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)` and `mcp(*)`
+(deny beats allow); `--sandbox` keeps the terminal sandboxed. Never `--dangerously-skip-permissions`, and
+not `--mode plan` (a `/plan` prompt prefix, which `--disable-slash-commands` switches off). Asking about a
+project adds `read_file(<folder>)` allow rules instead of `--add-dir`, so the project's `.agents` config
+never loads. The user's own hooks, plugins and MCP servers still start (agy has no per-run switch; MCP
+tool calls are denied). Each run's conversation is deleted afterwards (`agy conversations clean --yes <id>`),
+like Claude's `--no-session-persistence`. Sign-in comes from `agy login --status` (1.5.28+; older: whether
+`agy usage` works), models from `agy models`, and the weekly / 5-hour quota left from `agy usage --json`,
+shown next to the account.
+
+**Fallbacks.** An engine's own failure (not installed, signed out, out of quota, timed out, an empty or
+wrong-shaped answer after the retry, an agent error) moves the job to the next engine: for Auto, the next
+ready one; for an explicit pick, only the other engines ticked in Settings → Intelligence (no list, no
+fallback). Screenshot jobs only go to engines that can see. Main remembers an engine that ran out of
+quota, was signed out or timed out for 10 minutes, so queued jobs skip it at once; Refresh in Settings,
+or changing the engine/model, forgets that. The answer says which engine wrote it ("Written with Codex —
+Claude Code was out of quota"). Jobs queue per engine, one at a time, an Ask ahead of background work.
 
 **Cursor models and context window.** Sutra drives Cursor the way ViewCode does: `initialize` advertises
 `clientCapabilities._meta.parameterizedModelPicker`, so the model list is `cursor/list_available_models`
@@ -94,7 +128,9 @@ A project can link the folders where its code lives (project page → **Code →
   `--add-dir` for every folder and `--strict-mcp-config`; Gemini runs in `plan` mode with
   `--include-directories`; Codex reads by absolute path in its `read-only` sandbox; Cursor/Grok/Droid/
   Command Code get the folder's absolute path in the prompt (Cursor in `ask` mode, tool permissions
-  refused). The prompt tells the agent to cite files and never change anything. Notes, minutes and
+  refused). OpenCode gets `read`/`grep`/`glob` back, allowed only inside those folders
+  (`external_directory`), `.env` files still closed; everything else stays denied. Antigravity gets
+  `read_file(<folder>)` allow rules (not tried live yet). The prompt tells the agent to cite files and never change anything. Notes, minutes and
   clean-up never get the folder. "Let Ask read the code" turns it off per project.
 - **Paired phone.** The phone has no folder paths: its question names the project and the meeting
   (uid), and the Mac finds that project's folders in its own database before running the agent.
@@ -133,8 +169,10 @@ Settings → General → **Take screenshots during meetings** (desktop, off by d
   which are copied to `recordings/kept/<meeting>/` and shown under **On screen** in the notes. It's told
   to skip unrelated apps, notifications, private chats and anything with secrets.
   - Claude Code opens the images with its `Read` tool only; Codex takes them as `--image` attachments;
-    Gemini reads them in `plan` mode; Cursor/Grok/Droid get ACP image blocks when the agent advertises
-    `promptCapabilities.image`. Command Code can't see images — notes then come from the transcript.
+    Gemini reads them in `plan` mode; Antigravity opens them with its `read_file` tool in the run's temp
+    dir, its workspace (checked on agy 1.5.28: it read the text off a test image); Cursor/Grok/Droid get ACP image blocks when the agent advertises
+    `promptCapabilities.image`. Command Code and OpenCode can't see images (OpenCode's `-f` attaches
+    local files as text) — notes then come from the transcript.
   - Checked with the real Claude Code CLI: given a slide, code, a private chat and a blank desktop, it
     kept the slide and the code, skipped the chat and the desktop, and pulled "$1.2M ARR by Sept 30"
     and `MAX_WEBHOOK_RETRIES = 7` — neither said aloud.

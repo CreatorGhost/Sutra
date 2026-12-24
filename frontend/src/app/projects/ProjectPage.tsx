@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Check, ListFilter, Mic, Plus, Trash2, UserPlus, X } from "lucide-react";
+import { ArrowLeft, Check, ListFilter, Mic, Plus, Sparkles, Trash2, UserPlus, X } from "lucide-react";
+import { useRecorder } from "../recorder";
+import { RECORD_SHORTCUT, shortcutLabel } from "../platform";
 import { api } from "../../local/sutra";
 import { BRIEF_CAP, clampBrief, type ProjectTerm } from "../../local/repo";
 import { notifyDataChanged } from "../events";
@@ -32,6 +34,7 @@ export function ProjectPage() {
   const [brief, setBrief] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [toast, showToast] = useToast();
+  const { state: rec, startRecording } = useRecorder();
 
   const reload = useCallback(async () => {
     try {
@@ -86,6 +89,13 @@ export function ProjectPage() {
         <button className="icon-btn ghost sm back-btn" onClick={() => nav("/projects")} aria-label="All projects" title="All projects"><ArrowLeft size={18} /></button>
         <span className="crumb"><button className="crumb-link" onClick={() => nav("/projects")}>Projects</button><span className="faint"> / </span><span className="crumb-cur">{name || "Untitled project"}</span></span>
         <div className="spacer" />
+        <div className="top-actions">
+          <button className="btn sm" onClick={() => nav(`/ask?project=${pid}`)} title="Ask about this project's meetings"><Sparkles size={13} /> Ask</button>
+          <button className="btn sm thread" onClick={() => { void startRecording({ projectId: pid }); nav("/live"); }}
+            disabled={rec.capture !== "idle"} title={`Start recording in ${projectName(project)} (${shortcutLabel(RECORD_SHORTCUT)})`}>
+            <span className="rec-ring" /> Record in this project
+          </button>
+        </div>
       </div>
       <div className="scroll">
         <article className="doc">

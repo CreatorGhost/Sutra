@@ -4,7 +4,8 @@
 // change. Cloud (hybrid) is the supported path; on-device degrades to whatever its extract() returns.
 import * as repo from "./repo";
 import { MINUTES_JSON_SCHEMA, MINUTES_SYSTEM } from "./aiPrompts";
-import { buildSpeakerDisplay } from "./util";
+import { buildSpeakerDisplay, fitTranscript } from "./util";
+import { emitDataChanged } from "./events";
 import { assembleProjectContext } from "./projectContext";
 import type { Provider } from "../providers/provider";
 
@@ -38,9 +39,9 @@ export async function generateMinutes(
     // Never feed raw cluster ids ("c1") to the model — display unnamed speakers as "Speaker N" and
     // always prefer the enrolled person_name (regenerated minutes pick up names added after generation).
     const display = buildSpeakerDisplay(turns);
-    const transcript = turns
-      .map((t) => `${t.person_name || display.get(t.session_speaker_label) || "Speaker"}: ${t.text}`)
-      .join("\n");
+    // A very long meeting is shortened with a visible marker rather than failing the request.
+    const transcript = fitTranscript(turns
+      .map((t) => `${t.person_name || display.get(t.session_speaker_label) || "Speaker"}: ${t.text}`)).text;
     // Project grounding: if this conversation is mapped to a project with local context ON, PREPEND that
     // project's delimited <people>/<project_brief>/<terms> block + the anti-injection role constraint,
     // kept SEPARATE from the transcript. Empty/absent/disabled project => empty prefix (exact prior behavior).
@@ -61,6 +62,7 @@ export async function generateMinutes(
     await repo.setMinutes(convId, data);
     // Generating minutes confirms this was a meeting — keep the flag in sync for the chip / lists.
     try { await repo.setConversationMeeting(convId, true); } catch { /* flag is best-effort */ }
+    emitDataChanged();
     return { ok: true };
   } catch (e) {
     console.warn("generateMinutes failed", convId, e);

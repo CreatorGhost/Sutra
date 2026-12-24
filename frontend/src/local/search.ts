@@ -3,16 +3,21 @@
 import type { Provider } from "../providers/provider";
 import { q } from "./db";
 import { getSettings, memoriesForSearch, memoryCards } from "./repo";
-import { cosine } from "./util";
+import { STOPWORDS, cosine } from "./util";
 
 const num = (s: any, k: string, d: number) => {
   const v = typeof s[k] === "number" ? s[k] : Number(s[k]);
   return Number.isFinite(v) ? v : d;
 };
 
-function ftsTokens(query: string): string {
-  const toks = (query.match(/[\wऀ-ॿ]+/g) ?? []).slice(0, 24);
-  return toks.map((t) => `"${t.replace(/"/g, "")}"`).join(" OR ");
+/** The FTS5 query for a search: filler words dropped (unless that leaves nothing), each word a quoted
+ *  phrase, and words of 4+ letters also match as a prefix ("deploy" finds "deployment"). OR'd; bm25 ranks
+ *  documents matching more of them first. Exported for the unit test. */
+export function ftsTokens(query: string): string {
+  const all = [...new Set((query.toLowerCase().match(/[\p{L}\p{M}\p{N}_]+/gu) ?? []))];
+  const content = all.filter((t) => !STOPWORDS.has(t));
+  const toks = (content.length ? content : all).slice(0, 24);
+  return toks.map((t) => { const p = `"${t.replace(/"/g, "")}"`; return [...t].length >= 4 ? `${p}*` : p; }).join(" OR ");
 }
 
 function recency(createdAt: string, halfLifeDays: number): number {

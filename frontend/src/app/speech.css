@@ -14,3 +14,17 @@
 .speech-foot { margin: 10px 2px 0; font-size: 13px; color: var(--text-3); }
 .speech .set-row .bar { max-width: 360px; }
 .speech .mini-seg button[lang="hi"] { font-weight: 500; }
+/* Behaviour above the model name ("Fast", "Thorough"), and where the disk space went. */
+.speech-behaviour { font-size: 11.5px; font-weight: 600; color: var(--text-3); margin-bottom: 1px; }
+.speech-storage { color: var(--text-3); }
+
+/* Settings → Intelligence: "Writes notes with…" / "Transcribes with…" */
+.intel-summary .intel-sum-row { width: 100%; border: 0; background: none; text-align: left; cursor: pointer; color: var(--text); }
+.intel-summary .intel-sum-row:hover { background: color-mix(in srgb, var(--surface) 60%, transparent); }
+.intel-summary .intel-sum-row .d { font-size: 12px; color: var(--text-3); }
+.intel-summary .intel-sum-row .t { font-size: 14px; font-weight: 600; }
+.intel-block { margin-top: 26px; scroll-margin-top: 12px; }
+.intel-title { font-size: 14px; font-weight: 650; margin: 0 2px 10px; }
+.where-chip { height: 22px; font-size: 11.5px; gap: 4px; }
+.where-chip.local svg { color: var(--ok); }
+.set-row .t .where-chip { margin-left: 2px; }

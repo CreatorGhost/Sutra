@@ -72,7 +72,7 @@ export function RecordingBanner({ cid, v, startedAt, onChanged, toast }: {
           <div className="t">
             {visual?.error ? "The notes come from the transcript only"
               : visual ? `Notes written with ${visual.frames_seen} of ${visual.frames_total} screenshots`
-              : "Recording kept on this Mac"}
+              : "Recording kept on this computer"}
           </div>
           <div className="d">
             {visual?.error ? `${visual.error} ` : ""}

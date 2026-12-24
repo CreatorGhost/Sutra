@@ -1,6 +1,6 @@
 // Typed on-device data access (port of the Postgres-backed services' SQL). JSON columns are TEXT(JSON1).
 import type { AskScope } from "../providers/provider";
-import { q, run, exec, persist } from "./db";
+import { batch, q, run, exec, persist, type BatchStatement } from "./db";
 import { blobToVec, cosine, normName, vecToBlob } from "./util";
 import { coalesceTurns } from "./coalesce";
 import { micBleedIds } from "./channelAttribution";
@@ -70,10 +70,38 @@ export function clampBrief(raw: unknown, cap: number = BRIEF_CAP): string {
 // ---- sessions ----
 /** "phone" = a meeting recorded on a paired phone and saved here too (local/meetingBundle.ts). */
 export type SessionKind = "meeting" | "ambient" | "phone";
-export async function createSession(device?: string, kind: SessionKind = "ambient", sourceApp?: string | null) {
-  const { lastId } = await run("INSERT INTO sessions(device,status,kind,source_app) VALUES(?, 'active', ?, ?)", [device ?? null, kind, sourceApp ?? null]);
+/** `project`: the project picked before recording (a project id, null = no project); undefined = Auto
+ *  (Sutra decides after the notes, exactly as before). */
+export async function createSession(device?: string, kind: SessionKind = "ambient", sourceApp?: string | null, project?: number | null) {
+  const { lastId } = project === undefined
+    ? await run("INSERT INTO sessions(device,status,kind,source_app) VALUES(?, 'active', ?, ?)", [device ?? null, kind, sourceApp ?? null])
+    : await run("INSERT INTO sessions(device,status,kind,source_app,project_id,project_chosen) VALUES(?, 'active', ?, ?, ?, 1)", [device ?? null, kind, sourceApp ?? null, project]);
   await persist();
   return (await q("SELECT * FROM sessions WHERE id=?", [lastId]))[0];
+}
+/** Change a recording's project (also mid-recording): a project id, null = no project, undefined = Auto. */
+export async function setSessionProject(id: number, project: number | null | undefined) {
+  await run("UPDATE sessions SET project_id=?, project_chosen=? WHERE id=?", [project ?? null, project === undefined ? 0 : 1, id]);
+  await persist();
+}
+/** The project picked for a recording: a project id, null = no project, undefined = Auto (or no session). */
+export async function sessionProjectChoice(id: number): Promise<number | null | undefined> {
+  const r = (await q("SELECT project_id, project_chosen FROM sessions WHERE id=?", [id]))[0] as any;
+  if (!r || !Number(r.project_chosen)) return undefined;
+  return r.project_id == null ? null : Number(r.project_id);
+}
+/** The project last used in the past `withinMs` (picked for a recording, or set on a meeting) — the
+ *  default suggestion for the next recording. */
+export async function recentProjectId(withinMs = 2 * 3600_000, now = Date.now()): Promise<number | null> {
+  const fmt = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 19);
+  const since = fmt(now - withinMs), until = fmt(now + 60_000);
+  const r = (await q(`SELECT project_id, at FROM (
+      SELECT s.project_id project_id, s.started_at at FROM sessions s WHERE s.project_chosen=1 AND s.project_id IS NOT NULL
+      UNION ALL
+      SELECT c.project_id, COALESCE(c.started_at, c.created_at) FROM conversations c WHERE c.project_id IS NOT NULL AND COALESCE(c.project_auto,0)=0)
+    WHERE project_id IN (SELECT id FROM projects) AND REPLACE(at,'T',' ') >= ? AND REPLACE(at,'T',' ') <= ?
+    ORDER BY REPLACE(at,'T',' ') DESC LIMIT 1`, [since, until]))[0] as any;
+  return r?.project_id != null ? Number(r.project_id) : null;
 }
 export const getSession = async (id: number) => (await q("SELECT * FROM sessions WHERE id=?", [id]))[0];
 export async function closeSession(id: number) { await run("UPDATE sessions SET status='closed', ended_at=datetime('now') WHERE id=?", [id]); await persist(); }
@@ -148,15 +176,32 @@ export const findPersonByName = async (name: string) =>
 export const getMe = async () => (await q("SELECT * FROM people WHERE is_me=1 LIMIT 1"))[0];
 
 // ---- turns ----
+const TURN_INSERT = `INSERT INTO turns(session_id,window_index,session_speaker_label,person_id,speaker_confidence,text,lang,start_ts,end_ts,abs_start,redacted,voiceprint,channel,conversation_id)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+const turnParams = (t: any) =>
+  [t.session_id, t.window_index ?? 0, t.session_speaker_label, t.person_id ?? null, t.speaker_confidence ?? null,
+   t.text, t.lang ?? null, t.start_ts ?? null, t.end_ts ?? null, t.abs_start ?? null, t.redacted ? 1 : 0,
+   t.voiceprint != null ? vecToBlob(t.voiceprint) : null, t.channel ?? null, t.conversation_id ?? null];
 export async function insertTurn(t: any) {
-  const { lastId } = await run(
-    `INSERT INTO turns(session_id,window_index,session_speaker_label,person_id,speaker_confidence,text,lang,start_ts,end_ts,abs_start,redacted,voiceprint)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [t.session_id, t.window_index ?? 0, t.session_speaker_label, t.person_id ?? null, t.speaker_confidence ?? null,
-     t.text, t.lang ?? null, t.start_ts ?? null, t.end_ts ?? null, t.abs_start ?? null, t.redacted ? 1 : 0,
-     t.voiceprint != null ? vecToBlob(t.voiceprint) : null]);
+  const { lastId } = await run(TURN_INSERT, turnParams(t));
   await persist();
   return lastId;
+}
+/** Store one window's turns for one channel (0 owner mic, 1 call audio, null = mixed/unknown), replacing
+ *  whatever an earlier ingest of the SAME window + channel stored — so a replayed window (crash recovery,
+ *  the phone's outbox retrying, the desktop spool replaying after a crash) never duplicates lines. One
+ *  transaction: the old lines and the new ones never coexist, and a crash keeps one set or the other.
+ *  Replaced lines that were already in a conversation keep it. Returns the new turn ids, in order. */
+export async function replaceWindowTurns(sessionId: number, windowIndex: number, channel: 0 | 1 | null, turns: any[]): Promise<number[]> {
+  const prev = (await q("SELECT conversation_id FROM turns WHERE session_id=? AND window_index=? AND channel IS ? AND conversation_id IS NOT NULL LIMIT 1",
+    [sessionId, windowIndex, channel]))[0] as any;
+  const conv = prev?.conversation_id ?? null;
+  await batch([
+    { sql: "DELETE FROM turns WHERE session_id=? AND window_index=? AND channel IS ?", params: [sessionId, windowIndex, channel] },
+    ...turns.map((t) => ({ sql: TURN_INSERT, params: turnParams({ ...t, session_id: sessionId, window_index: windowIndex, channel, conversation_id: conv }) })),
+  ]);
+  await persist();
+  return (await q("SELECT id FROM turns WHERE session_id=? AND window_index=? AND channel IS ? ORDER BY id", [sessionId, windowIndex, channel])).map((r: any) => Number(r.id));
 }
 /** Session turns (in order) with their decoded per-turn voiceprint (null where none) — for clustering. */
 export const turnsForClustering = async (sid: number) =>
@@ -201,6 +246,23 @@ export const rawConversationTurns = (cid: number) =>
      WHERE t.conversation_id=? AND t.redacted=0 ORDER BY t.window_index,t.start_ts,t.id`, [cid]);
 /** Store a turn's cleaned text (raw t.text is never destroyed). */
 export async function setTurnClean(id: number, clean: string) { await run("UPDATE turns SET text_clean=? WHERE id=?", [clean, id]); await persist(); }
+/** Many cleaned lines in one transaction. */
+export async function setTurnsClean(rows: { id: number; clean: string }[]) {
+  if (!rows.length) return;
+  await batch(rows.map((r) => ({ sql: "UPDATE turns SET text_clean=? WHERE id=?", params: [r.clean, r.id] })));
+  await persist();
+}
+/** A session's lines English mode hasn't translated yet (text_orig is set once a line is translated). */
+export const untranslatedTurns = (sid: number) =>
+  q<{ id: number; text: string }>(`SELECT id,text FROM turns WHERE session_id=? AND text_orig IS NULL AND redacted=0
+     ORDER BY window_index,start_ts,id`, [sid]);
+/** Store English translations, keeping the spoken-language line in text_orig (also the "done" marker, so a
+ *  reprocess never translates a line twice). One transaction. */
+export async function setTurnsTranslated(rows: { id: number; text: string; lang: string }[]) {
+  if (!rows.length) return;
+  await batch(rows.map((r) => ({ sql: "UPDATE turns SET text_orig=text, text=?, lang=? WHERE id=? AND text_orig IS NULL", params: [r.text, r.lang, r.id] })));
+  await persist();
+}
 /** Flip a conversation between raw and cleaned text display/extraction. */
 export async function setConversationRefined(cid: number, on: boolean) { await run("UPDATE conversations SET refined=? WHERE id=?", [on ? 1 : 0, cid]); await persist(); }
 export const unsegmentedTurns = (sid: number) =>
@@ -231,6 +293,34 @@ export async function insertConversation(c: any) {
 export const setConversationTitle = async (id: number, title: string) => { await run("UPDATE conversations SET title=? WHERE id=?", [title, id]); await persist(); };
 export const setConversationStatus = async (id: number, status: string) => { await run("UPDATE conversations SET status=? WHERE id=?", [status, id]); await persist(); };
 export const setConversationMeeting = async (id: number, on: boolean) => { await run("UPDATE conversations SET is_meeting=? WHERE id=?", [on ? 1 : 0, id]); await persist(); };
+/** The notes failed: keep why, count it, and when (the launch-time recovery backs off on these). */
+export async function recordConversationFailure(id: number, reason: string) {
+  await run(`UPDATE conversations SET status='failed', fail_reason=?, fail_count=COALESCE(fail_count,0)+1, last_attempt_at=datetime('now') WHERE id=?`,
+    [String(reason || "Unknown error").slice(0, 500), id]);
+  await persist();
+}
+/** The automatic retry gives up on a conversation after this many failures (a manual retry always runs). */
+export const AUTO_RETRY_LIMIT = 3;
+/** …and waits this long after a failure before trying it again. */
+export const AUTO_RETRY_BACKOFF_MS = 60 * 60 * 1000;
+/** PURE: may the launch-time recovery try this conversation's notes again now? */
+export function autoRetryAllowed(c: { fail_count?: number | null; last_attempt_at?: string | null }, now = Date.now()): boolean {
+  const n = Number(c.fail_count) || 0;
+  if (n >= AUTO_RETRY_LIMIT) return false;
+  if (!n || !c.last_attempt_at) return true;
+  const s = String(c.last_attempt_at);
+  const t = Date.parse(s.includes("T") ? s : s.replace(" ", "T") + "Z");
+  return !Number.isFinite(t) || now - t >= AUTO_RETRY_BACKOFF_MS;
+}
+/** Conversations whose notes failed, newest first, with why — for a "retry" list. */
+export const failedConversations = async () =>
+  (await q(`SELECT c.id, c.session_id, COALESCE(c.title,'') title, c.started_at, c.created_at, c.status, c.fail_reason, COALESCE(c.fail_count,0) fail_count, c.last_attempt_at
+            FROM conversations c LEFT JOIN memories m ON m.conversation_id=c.id
+            WHERE m.id IS NULL AND (c.status='failed' OR COALESCE(c.fail_count,0)>0)
+            ORDER BY COALESCE(c.started_at, c.created_at) DESC`)) as { id: number; session_id: number | null; title: string; started_at: string | null; created_at: string; status: string; fail_reason: string | null; fail_count: number; last_attempt_at: string | null }[];
+/** Fail/attempt bookkeeping for a set of conversations (the recovery pass filters with autoRetryAllowed). */
+export const conversationAttempts = async (ids: number[]) =>
+  ids.length ? (await q(`SELECT id, fail_count, last_attempt_at FROM conversations WHERE id IN (${ids.map(() => "?").join(",")})`, ids)) as { id: number; fail_count: number | null; last_attempt_at: string | null }[] : [];
 
 // ---- minutes (Minutes of Meeting) — derived, non-destructive; one row per conversation ----
 export const setMinutes = async (cid: number, data: any) => {
@@ -258,22 +348,48 @@ export const setNotes = async (cid: number, style: string, data: unknown) => {
 export const clearNotes = async (cid: number) => { await run("DELETE FROM notes WHERE conversation_id=?", [cid]); await persist(); };
 export const setConversationSourceApp = async (id: number, app: string | null) => { await run("UPDATE conversations SET source_app=? WHERE id=?", [app, id]); await persist(); };
 export const setConversationTags = async (id: number, tags: string[]) => { await run("UPDATE conversations SET tags=? WHERE id=?", [J(tags), id]); await persist(); };
-/** Delete a conversation and everything derived from it. Graph entities/edges are kept (they are shared
- *  across conversations); their evidence simply points at a conversation that no longer exists. */
+/** Delete a conversation and everything derived from it, in ONE transaction (a crash mid-delete leaves it
+ *  whole, never half-gone; the conversation row goes last). Graph: its evidence is taken off shared edges
+ *  (an edge with no evidence left goes), its mentions are uncounted, and an entity nothing else mentions or
+ *  links to goes too (one a "Your Context" prior points at stays). Its training examples go with it. */
 export async function deleteConversation(cid: number) {
   const mem = (await q("SELECT id,title,summary,facts FROM memories WHERE conversation_id=?", [cid]))[0] as any;
+  const edges = (await q(`SELECT id, src_entity, dst_entity FROM edges
+                          WHERE EXISTS(SELECT 1 FROM json_each(edges.evidence) j WHERE json_extract(j.value,'$.conversation_id')=?)`, [cid])) as any[];
+  const mentioned = ((await q("SELECT entity_id FROM entity_mentions WHERE conversation_id=?", [cid])) as any[]).map((r) => Number(r.entity_id));
+  const legacy = [...new Set(edges.flatMap((e) => [Number(e.src_entity), Number(e.dst_entity)]))].filter((id) => !mentioned.includes(id));
+  const samples = ((await q("SELECT id FROM training_samples WHERE conversation_id=?", [cid])) as any[]).map((r) => Number(r.id));
+  const st: BatchStatement[] = [];
+  const inList = (sql: (ph: string) => string, ids: number[], extra: any[] = []) => {
+    for (let i = 0; i < ids.length; i += 800) { const b = ids.slice(i, i + 800); st.push({ sql: sql(b.map(() => "?").join(",")), params: [...extra, ...b] }); }
+  };
+  const edgeIds = edges.map((e) => Number(e.id));
+  inList((ph) => `UPDATE edges SET weight=MAX(1.0, weight-1.0),
+      evidence=(SELECT json_group_array(json(j.value)) FROM json_each(edges.evidence) j WHERE json_extract(j.value,'$.conversation_id') IS NOT ?)
+      WHERE id IN (${ph})`, edgeIds, [cid]);
+  inList((ph) => `DELETE FROM edges WHERE id IN (${ph}) AND json_array_length(evidence)=0`, edgeIds);
+  st.push({ sql: "UPDATE entities SET mention_count=MAX(0, mention_count-1) WHERE id IN (SELECT entity_id FROM entity_mentions WHERE conversation_id=?)", params: [cid] });
+  st.push({ sql: "DELETE FROM entity_mentions WHERE conversation_id=?", params: [cid] });
+  // An entity counted before entity_mentions existed may have been mentioned elsewhere: only one with a
+  // single mention (this meeting's) is known to be orphaned.
+  const orphan = (max: number) => (ph: string) => `DELETE FROM entities WHERE id IN (${ph}) AND mention_count<=${max}
+      AND NOT EXISTS(SELECT 1 FROM entity_mentions m WHERE m.entity_id=entities.id)
+      AND NOT EXISTS(SELECT 1 FROM edges e WHERE e.src_entity=entities.id OR e.dst_entity=entities.id)
+      AND NOT EXISTS(SELECT 1 FROM priors p WHERE p.entity_id=entities.id)`;
+  inList(orphan(0), mentioned);
+  inList(orphan(1), legacy);
   if (mem) {
-    await ftsRemove(mem);
-    await run("DELETE FROM memories WHERE id=?", [mem.id]);
+    if (await hasFts()) st.push(ftsDeleteStatement(mem));
+    st.push({ sql: "DELETE FROM memories WHERE id=?", params: [mem.id] });
   }
-  await run("DELETE FROM action_items WHERE source_conversation=?", [cid]);
-  await run("DELETE FROM events WHERE conversation_id=?", [cid]);
-  await run("DELETE FROM notes WHERE conversation_id=?", [cid]);
-  await run("DELETE FROM meeting_chat WHERE conversation_id=?", [cid]);
-  await run("DELETE FROM meeting_visual WHERE conversation_id=?", [cid]);
-  await run("DELETE FROM meeting_images WHERE conversation_id=?", [cid]);
-  await run("DELETE FROM turns WHERE conversation_id=?", [cid]);
-  await run("DELETE FROM conversations WHERE id=?", [cid]);
+  for (const t of ["training_edits", "training_audio", "training_asr", "training_extraction"]) inList((ph) => `DELETE FROM ${t} WHERE sample_id IN (${ph})`, samples);
+  st.push({ sql: "DELETE FROM training_samples WHERE conversation_id=?", params: [cid] });
+  for (const [t, col] of [["action_items", "source_conversation"], ["events", "conversation_id"], ["notes", "conversation_id"], ["minutes", "conversation_id"],
+    ["meeting_chat", "conversation_id"], ["meeting_visual", "conversation_id"], ["meeting_images", "conversation_id"], ["turns", "conversation_id"]]) {
+    st.push({ sql: `DELETE FROM ${t} WHERE ${col}=?`, params: [cid] });
+  }
+  st.push({ sql: "DELETE FROM conversations WHERE id=?", params: [cid] });
+  await batch(st);
   await persist();
 }
 /** The most recent conversation(s) of a session — where a finished recording lands. */
@@ -304,10 +420,13 @@ export const upcomingEvents = (nowIso: string) =>
   q(`SELECT e.id,e.title,e.when_text,e.start_ts,e.kind,e.conversation_id, c.title conv_title
      FROM events e LEFT JOIN conversations c ON c.id=e.conversation_id
      WHERE e.start_ts IS NOT NULL AND e.start_ts >= ? ORDER BY e.start_ts LIMIT 50`, [nowIso]);
-export const listConversations = async () =>
+/** Newest first; `limit` (default 500) and `offset` page through them. Rows carry the conversation's
+ *  status and fail_reason / fail_count / last_attempt_at. */
+export const listConversations = async (opts: { limit?: number; offset?: number } = {}) =>
   (await q(`SELECT c.*, m.summary, m.subtitle, m.importance AS importance_score, m.type_tags, json_array_length(m.action_items) action_count
             FROM conversations c LEFT JOIN memories m ON m.conversation_id=c.id
-            ORDER BY COALESCE(c.started_at, c.created_at) DESC LIMIT 500`)).map((r: any) =>
+            ORDER BY COALESCE(c.started_at, c.created_at) DESC LIMIT ? OFFSET ?`,
+    [Math.max(1, Math.min(5000, Math.floor(Number(opts.limit) || 500))), Math.max(0, Math.floor(Number(opts.offset) || 0))])).map((r: any) =>
     ({ ...r, type_tags: P(r.type_tags, []), tags: P(r.tags, []), participant_person_ids: P(r.participant_person_ids, []) }));
 export async function conversationDetail(cid: number) {
   const conv = (await q("SELECT * FROM conversations WHERE id=?", [cid]))[0] as any;
@@ -369,33 +488,48 @@ export async function conversationDetailSafe(cid: number) {
 // memories_fts is CONTENTLESS (content=''), so a plain DELETE is rejected ("cannot DELETE from
 // contentless fts5 table"). Removing a row needs the FTS5 'delete' command with the ORIGINAL values.
 const ftsText = (factsJson: unknown) => P<string[]>(factsJson, []).join(" ");
-async function ftsRemove(row: { id: number; title?: string | null; summary?: string | null; facts?: unknown }) {
-  try {
-    await run("INSERT INTO memories_fts(memories_fts,rowid,title,summary,facts) VALUES('delete',?,?,?,?)",
-      [row.id, row.title ?? "", row.summary ?? "", ftsText(row.facts)]);
-  } catch (e) { console.warn("FTS delete skipped", e); }
+const ftsDeleteStatement = (row: { id: number; title?: string | null; summary?: string | null; facts?: unknown }): BatchStatement => ({
+  sql: "INSERT INTO memories_fts(memories_fts,rowid,title,summary,facts) VALUES('delete',?,?,?,?)",
+  params: [row.id, row.title ?? "", row.summary ?? "", ftsText(row.facts)],
+});
+/** Whether this engine has the FTS5 mirror (the web build may not): its statements can then ride in a
+ *  transaction, where a failing one would sink the whole write. */
+let ftsAvailable: boolean | null = null;
+async function hasFts(): Promise<boolean> {
+  if (ftsAvailable == null) {
+    try { await q("SELECT rowid FROM memories_fts LIMIT 0"); ftsAvailable = true; } catch { ftsAvailable = false; }
+  }
+  return ftsAvailable;
 }
 
-export async function upsertMemory(m: any, embedding?: number[]) {
+/** The writes that store a conversation's memory and its FTS mirror (old index entry out, new one in), for
+ *  a caller's transaction. The memory row is a conversation's "notes are done" marker. */
+export async function memoryStatements(m: any, embedding?: number[]): Promise<BatchStatement[]> {
   const prev = (await q("SELECT id,title,summary,facts FROM memories WHERE conversation_id=?", [m.conversation_id]))[0] as any;
-  if (prev) await ftsRemove(prev);
-  await run(
-    `INSERT INTO memories(conversation_id,title,subtitle,summary,facts,action_items,decisions,open_questions,importance,type_tags,embedding,embed_model,embed_dim)
+  const fts = await hasFts();
+  const st: BatchStatement[] = [];
+  if (prev && fts) st.push(ftsDeleteStatement(prev));
+  st.push({
+    sql: `INSERT INTO memories(conversation_id,title,subtitle,summary,facts,action_items,decisions,open_questions,importance,type_tags,embedding,embed_model,embed_dim)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(conversation_id) DO UPDATE SET title=excluded.title,subtitle=excluded.subtitle,summary=excluded.summary,facts=excluded.facts,
        action_items=excluded.action_items,decisions=excluded.decisions,open_questions=excluded.open_questions,importance=excluded.importance,
        type_tags=excluded.type_tags,embedding=excluded.embedding,embed_model=excluded.embed_model,embed_dim=excluded.embed_dim`,
-    [m.conversation_id, m.title ?? "", m.subtitle ?? null, m.summary, J(m.facts ?? []), J(m.action_items ?? []), J(m.decisions ?? []),
-     J(m.open_questions ?? []), m.importance ?? 0.5, J(m.type_tags ?? []), embedding ? vecToBlob(embedding) : null, m.embed_model ?? null, embedding?.length ?? null]);
-  const row = (await q("SELECT id FROM memories WHERE conversation_id=?", [m.conversation_id]))[0] as any;
-  const id = row.id;
-  try {
-    await run("INSERT INTO memories_fts(rowid,title,summary,facts) VALUES(?,?,?,?)",
-      [id, m.title ?? "", m.summary, (m.facts ?? []).join(" ")]);
-  } catch (e) { console.warn("FTS mirror skipped (engine without FTS5?)", e); }
-  await persist();
-  return id;
+    params: [m.conversation_id, m.title ?? "", m.subtitle ?? null, m.summary, J(m.facts ?? []), J(m.action_items ?? []), J(m.decisions ?? []),
+      J(m.open_questions ?? []), m.importance ?? 0.5, J(m.type_tags ?? []), embedding ? vecToBlob(embedding) : null, m.embed_model ?? null, embedding?.length ?? null],
+  });
+  if (fts) st.push({ sql: "INSERT INTO memories_fts(rowid,title,summary,facts) SELECT id,?,?,? FROM memories WHERE conversation_id=?",
+    params: [m.title ?? "", m.summary, (m.facts ?? []).join(" "), m.conversation_id] });
+  return st;
 }
+
+export async function upsertMemory(m: any, embedding?: number[]) {
+  await batch(await memoryStatements(m, embedding));
+  await persist();
+  return ((await q("SELECT id FROM memories WHERE conversation_id=?", [m.conversation_id]))[0] as any).id;
+}
+export const conversationMemoryId = async (cid: number): Promise<number | null> =>
+  ((await q("SELECT id FROM memories WHERE conversation_id=?", [cid]))[0] as any)?.id ?? null;
 export const memoriesForSearch = async () =>
   (await q("SELECT id,conversation_id,embedding,created_at FROM memories WHERE embedding IS NOT NULL"))
     .map((r: any) => ({ id: r.id, conversation_id: r.conversation_id, created_at: r.created_at, vec: blobToVec(r.embedding) }));
@@ -424,6 +558,25 @@ export const insertAction = async (a: any) => {
     [a.text, a.owner ?? null, a.due ?? null, a.source_conversation ?? null]);
   await persist();
 };
+/** PURE: an action item's identity across re-extractions — its words, case and punctuation ignored. */
+export const actionKey = (text: unknown) => String(text ?? "").toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+/** The writes that replace a conversation's action items with a fresh extraction's, keeping what the user
+ *  did to the ones that are still there: an item matching an old one by text (and owner, else by text
+ *  alone — a speaker may have been named since) keeps its status, draft and age. */
+export async function actionStatements(cid: number, items: { text: string; owner?: string | null; due?: string | null }[]): Promise<BatchStatement[]> {
+  const old = (await q("SELECT text, owner, status, generated_draft, created_at FROM action_items WHERE source_conversation=? ORDER BY id", [cid])) as any[];
+  const used = new Set<any>();
+  const take = (pred: (o: any) => boolean) => { const o = old.find((x) => !used.has(x) && pred(x)); if (o) used.add(o); return o; };
+  const st: BatchStatement[] = [{ sql: "DELETE FROM action_items WHERE source_conversation=?", params: [cid] }];
+  for (const a of items) {
+    if (!a || !String(a.text ?? "").trim()) continue;
+    const k = actionKey(a.text), ok = actionKey(a.owner);
+    const prev = take((o) => actionKey(o.text) === k && actionKey(o.owner) === ok) ?? take((o) => actionKey(o.text) === k);
+    st.push({ sql: "INSERT INTO action_items(text,owner,status,due,source_conversation,generated_draft,created_at) VALUES(?,?,?,?,?,?,COALESCE(?,datetime('now')))",
+      params: [a.text, a.owner ?? null, prev?.status ?? "open", a.due ?? null, cid, prev?.generated_draft ?? null, prev?.created_at ?? null] });
+  }
+  return st;
+}
 export const listActions = (status?: string) =>
   status ? q("SELECT * FROM action_items WHERE status=? ORDER BY created_at DESC", [status])
          : q("SELECT * FROM action_items ORDER BY created_at DESC LIMIT 300");
@@ -443,11 +596,19 @@ export const getSettings = async (): Promise<Record<string, unknown>> => {
   try { return P((((await q("SELECT data FROM settings WHERE id=1"))[0] as any) || {}).data, {} as Record<string, unknown>); }
   catch (e) { console.warn("getSettings failed; using defaults", e); return {}; }
 };
-export async function putSettings(patch: Record<string, unknown>) {
-  const cur = await getSettings();
-  await run("UPDATE settings SET data=? WHERE id=1", [J({ ...cur, ...patch })]);
-  await persist();
-  return { ...cur, ...patch };
+// Settings are one JSON row: two saves at once would each read the old row and the second would drop the
+// first's keys. Saves run one at a time, and read strictly (getSettings' {} fallback would wipe them).
+let settingsWrites: Promise<unknown> = Promise.resolve();
+export function putSettings(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const job = settingsWrites.then(async () => {
+    const cur = P((((await q("SELECT data FROM settings WHERE id=1"))[0] as any) || {}).data, {} as Record<string, unknown>);
+    const next = { ...cur, ...patch };
+    await run("UPDATE settings SET data=? WHERE id=1", [J(next)]);
+    await persist();
+    return next;
+  });
+  settingsWrites = job.catch(() => {});
+  return job;
 }
 
 // ---- priors ("Your Context") — a profile tier of the user's personal beliefs, canonicalized + decaying ----
@@ -900,16 +1061,19 @@ export const deleteMeetingImage = async (id: number) => { await run("DELETE FROM
 export const clearMeetingImages = async (cid: number) => { await run("DELETE FROM meeting_images WHERE conversation_id=?", [cid]); await persist(); };
 
 /** Transcript lines that mention any of `words` (lowercase), best matches first — what Ask quotes when the
- *  question is about what someone SAID, which summaries leave out. `convIds` limits it to those meetings. */
+ *  question is about what someone SAID, which summaries leave out. `convIds` limits it to those meetings.
+ *  Ranked in SQL (lines matching more words first, then newest), so an older meeting's best line isn't
+ *  cut by a cap on newer weaker ones. */
 // ponytail: LIKE scan over turns; fine for thousands of meetings, add an FTS5 mirror of turns if it gets slow.
 export async function searchTurns(words: string[], convIds: number[] | null = null, limit = 24) {
+  words = [...new Set(words.map((w) => String(w).toLowerCase().replace(/[%_\\]/g, "")).filter(Boolean))].slice(0, 12);
   if (!words.length || (convIds && !convIds.length)) return [];
+  const likes = words.map((w) => `%${w}%`);
+  const hits = words.map(() => "(CASE WHEN lower(t.text) LIKE ? THEN 1 ELSE 0 END)").join(" + ");
   const where = words.map(() => "lower(t.text) LIKE ?").join(" OR ");
   const inIds = convIds ? ` AND t.conversation_id IN (${convIds.map(() => "?").join(",")})` : "";
-  const rows = (await q(`SELECT t.conversation_id, t.text, t.start_ts, t.session_speaker_label, p.canonical_name person_name, p.is_me
-                         FROM turns t LEFT JOIN people p ON p.id=t.person_id
-                         WHERE t.redacted=0 AND t.conversation_id IS NOT NULL AND (${where})${inIds}
-                         ORDER BY t.id DESC LIMIT 400`, [...words.map((w) => `%${w}%`), ...(convIds ?? [])])) as any[];
-  const hits = (r: any) => { const s = String(r.text).toLowerCase(); return words.filter((w) => s.includes(w)).length; };
-  return rows.map((r) => ({ ...r, hits: hits(r) })).sort((a, b) => b.hits - a.hits).slice(0, limit);
+  return (await q(`SELECT t.conversation_id, t.text, t.start_ts, t.session_speaker_label, p.canonical_name person_name, p.is_me, (${hits}) hits
+                   FROM turns t LEFT JOIN people p ON p.id=t.person_id
+                   WHERE t.redacted=0 AND t.conversation_id IS NOT NULL AND (${where})${inIds}
+                   ORDER BY hits DESC, t.id DESC LIMIT ?`, [...likes, ...likes, ...(convIds ?? []), limit])) as any[];
 }

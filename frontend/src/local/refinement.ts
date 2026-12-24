@@ -1,26 +1,49 @@
 // Transcript refinement service. Non-destructive: raw turns.text stays the source of truth; cleaned
 // text lands in turns.text_clean and conversations.refined decides which is used. Cloud or agent engine — the
 // on-device provider's refine() is a no-op, so we bail before touching anything. Idempotent: re-running
-// just re-cleans the same rows. A per-batch failure leaves that batch's raw text untouched.
+// just re-cleans the same rows. A failed batch leaves its raw text untouched and stops the pass.
 import * as repo from "./repo";
 import { extractConversation } from "./extraction";
 import { assembleProjectContext } from "./projectContext";
 import { clampBrief, BRIEF_CAP } from "./repo";
 import type { Provider, RefineOpts } from "../providers/provider";
 import { isFullTextEngine } from "../providers";
+import { prioritized } from "./priority";
+import { batchByChars } from "./translation";
 
-const BATCH = 30; // 30 turns is ample local context for a conservative cleanup pass; no cross-batch state.
+/** One clean-up call carries about this many characters (~6-8k tokens with the prompt), and at most
+ *  REFINE_BATCH_LINES lines: enough context for a conservative pass, a handful of calls per meeting. */
+export const REFINE_BATCH_CHARS = 24_000;
+export const REFINE_BATCH_LINES = 250;
+const DEVANAGARI = /[ऀ-ॿ]/;
+
+/** PURE: keep a cleaned line only if it's safe — non-empty, no Devanagari in English mode, and not wildly
+ *  longer/shorter than the raw line (a rewrite, not a cleanup). Returns the line to store, or null. */
+export function acceptCleanLine(raw: string, cleaned: unknown, english: boolean): string | null {
+  if (typeof cleaned !== "string" || !cleaned.trim()) return null;
+  if (english && DEVANAGARI.test(cleaned)) return null;
+  const wRaw = (raw.match(/\S+/g) || []).length;
+  const wNew = (cleaned.match(/\S+/g) || []).length;
+  if (wRaw > 0 && (wNew > wRaw * 2.5 + 4 || wNew < wRaw * 0.4 - 4)) return null;
+  return cleaned;
+}
 
 /** Clean a conversation's transcript in place (raw preserved), flag it refined, then rebuild
- *  memory/graph/embeddings from the now-cleaned text. */
+ *  memory/graph/embeddings from the now-cleaned text. Batches by characters; English mode is ONE refine
+ *  call per batch (refine translates leftover Hindi itself), with translate only for lines that still came
+ *  back in Devanagari. The first engine error (signed out, timed out, out of quota) stops the pass: what
+ *  was cleaned so far is kept. "Refined" is only set when at least one line actually changed.
+ *  `minutesFollow` is passed to the extraction (see extractConversation). */
 export async function cleanConversation(
   convId: number,
   provider: Provider,
-): Promise<{ ok: boolean; refinedTurns?: number; reason?: string; extracted?: any }> {
+  opts: { minutesFollow?: boolean } = {},
+): Promise<{ ok: boolean; refinedTurns?: number; reason?: string; error?: string; partial?: boolean; extracted?: any }> {
   if (!isFullTextEngine(provider)) return { ok: false, reason: "cloud-only" };
+  const engine = prioritized(provider, "background");
   try {
     const lang = String((await repo.getSettings()).transcript_lang ?? "english");
-    const mode = lang === "english" ? "english" : "other";
+    const english = lang === "english";
 
     // Meetings recorded before the mic-bleed check: drop the copies now, before cleaning and re-writing notes.
     const sid = await repo.conversationSession(convId).catch(() => null);
@@ -44,52 +67,43 @@ export async function cleanConversation(
     } catch (e) { console.warn("project context lookup skipped", convId, e); }
 
     let refinedTurns = 0;
-    for (let i = 0; i < rows.length; i += BATCH) {
-      const batch = rows.slice(i, i + BATCH);
+    let error: string | undefined;
+    for (const group of batchByChars(rows.map((t) => String(t.text ?? "")), REFINE_BATCH_CHARS, REFINE_BATCH_LINES)) {
+      const batch = group.map((i) => rows[i]);
       const texts = batch.map((t) => String(t.text ?? ""));
+      let out: string[];
       try {
-        // English mode: translate() is the reliable Hindi→English path (refine() leaks Devanagari and
-        // gets rejected by the guard below). Translate first, then conservatively de-noise the English
-        // via refine in 'other' mode (no second translation, so no Devanagari risk). Each step is a
-        // strict 1:1 array; if either returns a bad length we fall back to the prior text per index.
-        let out: string[];
-        if (mode === "english") {
-          const en = await provider.translate(texts);
-          const safe = Array.isArray(en) && en.length === texts.length ? en : texts;
-          const cleaned = await provider.refine(safe, { mode: "other", ...ctxOpts });
-          out =
-            Array.isArray(cleaned) && cleaned.length === texts.length
-              ? cleaned.map((c, k) => (typeof c === "string" && c.trim() ? c : safe[k]))
-              : safe;
-        } else {
-          out = await provider.refine(texts, { mode: "other", ...ctxOpts });
-        }
-        if (Array.isArray(out) && out.length === texts.length) {
-          // STRICT 1:1 gate passed — apply per-line, keeping raw for any suspect line.
-          for (let j = 0; j < batch.length; j++) {
-            const c = out[j];
-            if (!c || !c.trim()) continue; // empty -> keep raw
-            if (mode === "english" && /[ऀ-ॿ]/.test(c)) continue; // Devanagari leak -> keep raw
-            const wRaw = (texts[j].match(/\S+/g) || []).length;
-            const wNew = (c.match(/\S+/g) || []).length;
-            if (wRaw > 0 && (wNew > wRaw * 2.5 + 4 || wNew < wRaw * 0.4 - 4)) continue; // abnormal length -> keep raw
-            await repo.setTurnClean(batch[j].id, c);
-            refinedTurns++;
+        out = await engine.refine(texts, { mode: english ? "english" : "other", ...ctxOpts });
+        if (!Array.isArray(out) || out.length !== texts.length) continue; // not 1:1 -> skip whole batch (raw kept)
+        if (english) {
+          // Lines refine left in Devanagari: one translate call for just those.
+          const left = out.map((c, k) => (typeof c === "string" && DEVANAGARI.test(c) ? k : -1)).filter((k) => k >= 0);
+          if (left.length) {
+            const en = await engine.translate(left.map((k) => texts[k]));
+            if (Array.isArray(en) && en.length === left.length) left.forEach((k, j) => { out[k] = en[j]; });
           }
-        } // else: count mismatch -> skip whole batch (raw kept)
-      } catch (e) {
-        // keep raw for this batch
-        console.warn("refine batch skipped", e);
+        }
+      } catch (e: any) {
+        // An engine-level failure won't fix itself on the next batch: stop, keep what's been cleaned.
+        error = String(e?.message ?? e);
+        console.warn("clean-up stopped", convId, e);
+        break;
       }
+      // STRICT 1:1 gate passed — apply per-line, keeping raw for any suspect or unchanged line.
+      const changed = batch.map((t, j) => ({ id: t.id, clean: acceptCleanLine(texts[j], out[j], english) }))
+        .filter((x, j): x is { id: number; clean: string } => x.clean != null && x.clean !== texts[j]);
+      await repo.setTurnsClean(changed);
+      refinedTurns += changed.length;
     }
 
+    if (!refinedTurns) return { ok: false, reason: error ? "error" : "unchanged", refinedTurns: 0, ...(error ? { error } : {}) };
     await repo.setConversationRefined(convId, true);
-    const extracted = await extractConversation(convId, provider); // rebuild memory/graph/embeddings from cleaned text
-    return { ok: true, refinedTurns, extracted };
+    const extracted = await extractConversation(convId, provider, undefined, { minutesFollow: opts.minutesFollow }); // rebuild memory/graph/embeddings from cleaned text
+    return { ok: true, refinedTurns, extracted, ...(error ? { partial: true, error } : {}) };
   } catch (e) {
-    // Top-level failure: raw text is intact and refined defaults to 0, so no revert needed.
+    // Top-level failure: raw text is intact and refined is untouched (or set with cleaned lines in place).
     console.warn("cleanConversation failed", convId, e);
-    return { ok: false, reason: "error" };
+    return { ok: false, reason: "error", error: String((e as any)?.message ?? e) };
   }
 }
 

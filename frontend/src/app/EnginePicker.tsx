@@ -59,6 +59,8 @@ function useEngineSource(): EngineSource | null {
   }, []);
 
   const save = async (patch: Record<string, unknown>) => {
+    // A new engine or model: give engines that failed a moment ago another chance.
+    if (desktop && Object.keys(patch).some((k) => k === "ai_engine" || (k.startsWith("ai_model_") && k !== FAVORITES_KEY))) void desktop.ai.forget?.().catch(() => {});
     await api.putSettings(patch);
     setSettings((s) => ({ ...s, ...patch }));
     window.dispatchEvent(new Event(EVT));
@@ -173,7 +175,7 @@ function PickerPanel({ agents, settings, activeId, activeModel, remote, context,
         <div className="mp-rail-sep" />
         {rail.map((a) => (
           <RailButton key={a.id} on={tab === a.id && !query} dim={!agentReady(a)} onClick={() => { setQuery(""); setTab(a.id); }}
-            label={`${AGENTS[a.id].label}${agentReady(a) ? "" : remote ? " — set up on your Mac" : a.installed ? " — sign in" : " — not installed"}`}>
+            label={`${AGENTS[a.id].label}${agentReady(a) ? "" : remote ? " — set up on your computer" : a.installed ? " — sign in" : " — not installed"}`}>
             <EngineLogo id={a.id} size={17} />
           </RailButton>
         ))}
@@ -240,8 +242,8 @@ function SetupHint({ st, remote, onManage }: { st: AgentStatus; remote: boolean;
     return (
       <div className="mp-setup">
         <EngineLogo id={st.id} size={22} />
-        <div className="mp-setup-title">{AGENTS[st.id].label} isn't ready on your Mac</div>
-        <div className="mp-setup-text">Set it up in Sutra on your Mac, under Settings → Intelligence.</div>
+        <div className="mp-setup-title">{AGENTS[st.id].label} isn't ready on your computer</div>
+        <div className="mp-setup-text">Set it up in Sutra on your computer, under Settings → Intelligence.</div>
       </div>
     );
   }

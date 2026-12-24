@@ -16,15 +16,26 @@ import { QrScanner } from "./QrScanner";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-function statusLine(s: MacStatus, q: QueueStats | null): { kind?: "ok" | "err"; text: string } {
+function statusLine(s: MacStatus, q: QueueStats | null, hostName: string): { kind?: "ok" | "err"; text: string } {
   const waiting = q?.recordings ? ` — ${plural(q.recordings, "recording")} waiting` : "";
   switch (s.state) {
     case "online": return { kind: "ok", text: s.route === "lan" ? "Connected over Wi-Fi" : "Connected through your relay" };
     case "connecting": return { text: `Connecting…${waiting}` };
-    case "revoked": return { kind: "err", text: "Removed by your Mac" };
-    default: return { text: `Mac not reachable${waiting}` };
+    case "revoked": return { kind: "err", text: `Removed by ${hostName}` };
+    default: {
+      // Say which part is missing: this phone's network, the relay, or the computer itself.
+      const why = s.state === "offline" ? s.reason : undefined;
+      const text = why === "no_internet" ? "This phone is offline"
+        : why === "relay_unreachable" ? "Your relay isn't reachable"
+        : why === "computer_offline" ? `${hostName} is asleep or offline`
+        : why === "busy" ? `${hostName} is busy — retrying`
+        : `${hostName} isn't reachable`;
+      return { text: `${text}${waiting}` };
+    }
   }
 }
+
+const lossOf = (q: QueueStats | null) => (q ? q.windows + q.failed : 0);
 
 /** Scan the Mac's pairing code (or paste its link) and pair. Used here and on the phone's first screen. */
 export function PairControls({ onPaired, large = false }: { onPaired: (hostName: string) => void; large?: boolean }) {
@@ -74,10 +85,20 @@ export function MacSection({ settings, put, toast }: SectionProps) {
   const stats = useQueueStats(paired);
   const [justPaired, setJustPaired] = useState<string | null>(null);
   const [confirmUnpair, setConfirmUnpair] = useState(false);
+  /** What unpairing would delete, as last reported by unpair() itself (fresher than the stats). */
+  const [loss, setLoss] = useState<QueueStats | null>(null);
 
   const doUnpair = async () => {
-    setConfirmUnpair(false);
-    try { await unpair(); setJustPaired(null); toast("Unpaired"); } catch (e) { toast(friendlyError(e)); }
+    const shown = loss ?? stats;
+    try {
+      // Only what this confirmation showed may be deleted; if more turned up since, show that and ask again.
+      const r = await unpair({ discardWaiting: !!shown && (lossOf(shown) > 0 || shown.recordings > 0) });
+      if (!r.unpaired) { setLoss(r.waiting); return; }
+      setConfirmUnpair(false);
+      setLoss(null);
+      setJustPaired(null);
+      toast("Unpaired");
+    } catch (e) { toast(friendlyError(e)); }
   };
 
   const followMac = async () => {
@@ -87,7 +108,7 @@ export function MacSection({ settings, put, toast }: SectionProps) {
 
   const sendNow = () => {
     macConnection().kick();
-    void (stats?.failed ? outbox().retryFailed() : outbox().drain());
+    void (stats?.failed ? outbox().retryFailed() : outbox().nudge());
   };
 
   const pairButtons = <PairControls onPaired={setJustPaired} />;
@@ -95,10 +116,10 @@ export function MacSection({ settings, put, toast }: SectionProps) {
   if (!mac.pairing) {
     return (
       <>
-        <Group label="Your Mac" hint="On your Mac, open Sutra → Settings → Phones to show the pairing code.">
-          <Row title="Let your Mac do the work"
-            desc="Pair this phone with Sutra on your Mac. Your Mac transcribes your recordings and writes the notes with the AI you use there, and every meeting shows up on both. Nothing goes to the Sutra cloud." />
-          <Row title="Pair with your Mac" className="stack">{pairButtons}</Row>
+        <Group label="Your computer" hint="On your computer, open Sutra → Settings → Phones to show the pairing code.">
+          <Row title="Let your computer do the work"
+            desc="Pair this phone with Sutra on your Mac or Windows PC. It transcribes your recordings and writes the notes with the AI you use there, and every meeting shows up on both. Nothing goes to the Sutra cloud." />
+          <Row title="Pair with your computer" className="stack">{pairButtons}</Row>
         </Group>
       </>
     );
@@ -106,47 +127,53 @@ export function MacSection({ settings, put, toast }: SectionProps) {
 
   const p = mac.pairing;
   const info = mac.hostInfo;
-  const line = statusLine(mac.status, stats);
+  const line = statusLine(mac.status, stats, p.hostName);
   const own = pairedAiChoice(settings);
   const engineId = own.engine ?? info?.activeEngine ?? null;
   const engineModel = own.engine ? own.model : info?.activeModel ?? null;
   const engineText = engineId
-    ? `${AGENTS[engineId].label}${engineModel ? ` · ${prettyModel(engineModel)}` : ""}${own.engine ? "" : " (your Mac's choice)"}`
-    : "Your Mac's choice";
+    ? `${AGENTS[engineId].label}${engineModel ? ` · ${prettyModel(engineModel)}` : ""}${own.engine ? "" : ` (${p.hostName}'s choice)`}`
+    : `${p.hostName}'s choice`;
   const speech = info?.speech;
 
   return (
     <>
-      <Group label="Your Mac" hint={justPaired ? `Paired with ${justPaired}. Recordings from this phone are now transcribed on your Mac.`
+      <Group label="Your computer" hint={justPaired ? `Paired with ${justPaired}. Recordings from this phone are now transcribed on ${justPaired}.`
         : mac.status.state === "offline" ? mac.status.error ?? undefined : undefined}>
         <Row title={p.hostName} desc={<Status kind={line.kind}>{line.text}</Status>} />
         {mac.status.state === "revoked" ? (
           <>
             <Row title="Pair again" className="stack"
-              desc={`Your Mac no longer recognises this phone.${stats?.recordings ? ` ${plural(stats.recordings, "recording")} still waiting here will be sent once you pair again.` : ""}`}>
+              desc={`${p.hostName} no longer recognises this phone.${stats?.recordings ? ` ${plural(stats.recordings, "recording")} still waiting here will be sent once you pair again.` : ""}`}>
               {pairButtons}
             </Row>
           </>
         ) : info && (
           <>
             <Row title="AI" desc={engineText}>
-              {own.engine && <button className="btn sm" onClick={() => void followMac()}>Use Mac's choice</button>}
+              {own.engine && <button className="btn sm" onClick={() => void followMac()}>Use {p.hostName}'s choice</button>}
             </Row>
             <Row title="Transcription"
-              desc={speech?.ready ? `Ready on your Mac${speech.model ? ` · ${speech.model}` : ""}` : speech?.error ?? "Not set up on your Mac yet — choose a model in Settings → Transcription there."} />
+              desc={speech?.ready ? `Ready on ${p.hostName}${speech.model ? ` · ${speech.model}` : ""}` : speech?.error ?? `Not set up on ${p.hostName} yet — choose a model in Settings → Intelligence there.`} />
           </>
         )}
       </Group>
 
-      {!!stats && (stats.windows > 0 || stats.recordings > 0 || stats.failed > 0) && (
-        <Group label="Waiting on this phone" hint="Kept encrypted on this phone only until your Mac transcribes it, then deleted.">
-          {(stats.windows > 0 || stats.recordings > 0) && (
-            <Row title={plural(stats.recordings || 1, "recording")} desc={mac.status.state === "online" ? "Sending to your Mac…" : "It'll be sent when your Mac is reachable."}>
+      {!!stats && (stats.windows > 0 || stats.recordings > 0 || stats.failed > 0 || stats.notesFailed > 0) && (
+        <Group label="Waiting on this phone" hint={`Kept encrypted on this phone only until ${p.hostName} transcribes it, then deleted.`}>
+          {(stats.windows > 0 || stats.recordings > stats.notesFailed) && (
+            <Row title={plural(stats.recordings || 1, "recording")} desc={mac.status.state === "online" ? `Sending to ${p.hostName}…` : `It'll be sent when ${p.hostName} is reachable.`}>
               {mac.status.state !== "revoked" && <button className="btn sm" onClick={sendNow}><RotateCw size={14} /> Send now</button>}
             </Row>
           )}
+          {stats.notesFailed > 0 && (
+            <Row title={`Notes for ${plural(stats.notesFailed, "recording")} couldn't be written`}
+              desc={`The transcript is safe on this phone. Check the AI engine on ${p.hostName}, then try again.`}>
+              {mac.status.state !== "revoked" && <button className="btn sm" onClick={() => void outbox().retryNotes()}><RotateCw size={14} /> Retry</button>}
+            </Row>
+          )}
           {stats.failed > 0 && (
-            <Row title={`${plural(stats.failed, "part")} couldn't be transcribed`} desc="Your Mac couldn't read this audio after several tries.">
+            <Row title={`${plural(stats.failed, "part")} couldn't be transcribed`} desc={`${p.hostName} couldn't read this audio after several tries.`}>
               <div className="actions">
                 <button className="btn sm" onClick={() => void outbox().discardFailed()}><Trash2 size={14} /> Delete</button>
                 <button className="btn sm" onClick={() => void outbox().retryFailed()}><RotateCw size={14} /> Retry</button>
@@ -159,14 +186,16 @@ export function MacSection({ settings, put, toast }: SectionProps) {
       <Group>
         {!confirmUnpair ? (
           <Row title="Unpair" desc="This phone goes back to working on its own. Your meetings stay on both devices.">
-            <button className="btn sm danger" onClick={() => setConfirmUnpair(true)}>Unpair</button>
+            <button className="btn sm danger" onClick={() => { setLoss(null); setConfirmUnpair(true); }}>Unpair</button>
           </Row>
         ) : (
           <Row title={`Unpair from ${p.hostName}?`}
-            desc={stats?.windows || stats?.failed ? `${plural((stats.windows ?? 0) + (stats.failed ?? 0), "audio part")} waiting on this phone will be deleted — they haven't been transcribed yet.` : "Pair again any time from this screen."}>
+            desc={lossOf(loss ?? stats) ? `${plural(Math.max(1, (loss ?? stats)!.recordings), "recording")} waiting on this phone will be deleted (${plural(lossOf(loss ?? stats), "audio part")} not transcribed yet). This can't be undone.`
+              : (loss ?? stats)?.recordings ? `${plural((loss ?? stats)!.recordings, "recording")} waiting for notes from ${p.hostName} will stay on this phone without notes.`
+              : "Pair again any time from this screen."}>
             <div className="actions">
-              <button className="btn sm" onClick={() => setConfirmUnpair(false)}>Cancel</button>
-              <button className="btn sm danger" onClick={() => void doUnpair()}>Unpair</button>
+              <button className="btn sm" onClick={() => { setConfirmUnpair(false); setLoss(null); }}>Cancel</button>
+              <button className="btn sm danger" onClick={() => void doUnpair()}>{lossOf(loss ?? stats) ? "Delete and unpair" : "Unpair"}</button>
             </div>
           </Row>
         )}

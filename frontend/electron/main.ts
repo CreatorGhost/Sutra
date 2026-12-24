@@ -12,23 +12,30 @@
 //
 // Security: contextIsolation ON, nodeIntegration OFF, sandbox ON; the renderer only sees the frozen
 // preload bridge (electron/preload.ts).
-import { app, BrowserWindow, Menu, Tray, desktopCapturer, dialog, ipcMain, nativeImage, nativeTheme, screen, session, shell, systemPreferences } from "electron";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { app, BrowserWindow, Menu, Tray, clipboard, desktopCapturer, dialog, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, session, shell, systemPreferences } from "electron";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { realpath, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initDesktopStorage } from "./storage";
+import { closeDesktopStorage, initDesktopStorage } from "./storage";
+import { openDesktopStorage } from "../src/storage/desktopAdapter";
+import { appMenuTemplate, mergeFeatureList, pickScreenSource, windowColors } from "./desktopShell";
+import { checkDatabase, runSmoke, smokeOutFile, smokeRequested } from "./smoke";
 import { userPath } from "./proc";
 import { MeetingDetector } from "./meetingDetector";
-import { detectAgents, runAgent, setEnabledEngines } from "./agents";
+import { detectAgents, forgetEngineFailures, runAgent, setEnabledEngines, warmUpAgents } from "./agents";
 import { mcpInstall, mcpRemove, mcpSnippet, mcpStatus, type McpClientId } from "./mcpConnect";
-import { cancelSpeechDownload, deleteSpeechModel, downloadSpeechModel, speechStatus, transcribeSpeech } from "./speech/service";
+import { cancelSpeechDownload, deleteSpeechModel, downloadSpeechModel, probeSpeechRuntime, speechStatus, transcribeSpeech, warmSpeech } from "./speech/service";
+import { registerAudioSpoolIpc } from "./audioSpoolIpc";
+import { installCrashGuards, reloadOnCrash, syncPowerSave } from "./recordingGuard";
 import { initPairing, stopPairing } from "./pairing";
 import { grantedWorkspace, registerProjectFolderIpc } from "./projectFolders";
 import { registerRecordingIpc } from "./recordings";
 import { addToApple } from "./appleApps";
 import { AutoStop, macAppCandidates, meetingWindow, type Detection, type ScreenWindow, type TrackerUpdate } from "../src/shared/meetingRules";
 import { isAgentId, type AgentId, type AgentRequest } from "../src/shared/agentProtocol";
+import { isStreamId, throttleLatest } from "../src/shared/agentStream";
 
 const isMac = process.platform === "darwin";
 
@@ -44,22 +51,37 @@ if (existsSync(legacyUserData) && !existsSync(join(app.getPath("appData"), "Sutr
 // Dev only: a separate data folder (SUTRA_USER_DATA), so a dev copy can run beside the installed app
 // without sharing — or locking — its database.
 if (!app.isPackaged && process.env.SUTRA_USER_DATA) app.setPath("userData", process.env.SUTRA_USER_DATA);
+// Packaged-app smoke check (electron/smoke.ts, run by CI): a throwaway data folder, no window, no tray,
+// no network — it checks the native modules load and exits.
+const SMOKE = smokeRequested(process.argv, process.env);
+if (SMOKE) app.setPath("userData", mkdtempSync(join(tmpdir(), "sutra-smoke-")));
+/** `Sutra --quit` (the Windows installer, before replacing the app): the running Sutra quits properly. */
+const QUIT_REQUEST = process.argv.includes("--quit");
 
+// Chromium reads one value per feature switch (the last given), so each list is merged into any value
+// already on the command line rather than appended beside it.
+const addFeatures = (sw: "enable-features" | "disable-features", names: string[]) =>
+  app.commandLine.appendSwitch(sw, mergeFeatureList(app.commandLine.getSwitchValue(sw), names));
 // macOS system-audio loopback for getDisplayMedia goes through ScreenCaptureKit; these Chromium
 // features gate it on current Electron builds (unknown feature names are ignored, so this is safe).
-if (isMac) app.commandLine.appendSwitch("enable-features", "MacLoopbackAudioForScreenShare,MacSckSystemAudioLoopbackOverride");
+if (isMac) addFeatures("enable-features", ["MacLoopbackAudioForScreenShare", "MacSckSystemAudioLoopbackOverride"]);
+// Windows: Chromium counts a hidden or fully covered window as occluded and throttles its timers — the
+// recorder's too, and its window usually sits hidden in the tray for the whole call.
+if (process.platform === "win32") addFeatures("disable-features", ["CalculateNativeWinOcclusion"]);
 
-// Dev-only: expose a DevTools Protocol port for headless inspection. Absent in packaged builds.
-if (!app.isPackaged) {
+// Dev-only: expose a DevTools Protocol port for headless inspection. Absent in packaged builds (and in a
+// smoke check, which opens nothing).
+if (!app.isPackaged && !SMOKE) {
   app.commandLine.appendSwitch("remote-debugging-port", "9222");
   app.commandLine.appendSwitch("remote-allow-origins", "*");
 }
 
 // ---- preferences (main-process owned so detection works before any window loads) -------------------
 
-interface Prefs { detectMeetings: boolean; autoStop: boolean; enabledEngines: AgentId[] | null; captureScreen: boolean; theme: "light" | "dark" | null }
-// theme null = not chosen yet; loadPrefs settles it on the OS appearance.
-const DEFAULT_PREFS: Prefs = { detectMeetings: true, autoStop: true, enabledEngines: null, captureScreen: false, theme: null };
+interface Prefs { detectMeetings: boolean; autoStop: boolean; enabledEngines: AgentId[] | null; captureScreen: boolean; theme: "light" | "dark" | null; trayHintShown: boolean }
+// theme null = not chosen yet; loadPrefs settles it on the OS appearance. trayHintShown: Windows' one-time
+// "still running in the notification area" balloon was shown.
+const DEFAULT_PREFS: Prefs = { detectMeetings: true, autoStop: true, enabledEngines: null, captureScreen: false, theme: null, trayHintShown: false };
 const prefsPath = () => join(app.getPath("userData"), "prefs.json");
 let prefs: Prefs = { ...DEFAULT_PREFS };
 function loadPrefs(): void {
@@ -85,6 +107,10 @@ interface RecorderSnapshot {
   conversationId?: number | null;
   error?: string | null;
   askProject?: boolean;
+  /** Live assist (src/desktop/bridge.ts): relayed to the pill untouched. */
+  ask?: { key: string; question: string; answer: string; speaker?: string | null; at: number } | null;
+  suggestion?: { id: number | null; name: string } | null;
+  project?: string | null;
 }
 
 let mainWin: BrowserWindow | null = null;
@@ -161,7 +187,8 @@ function createMainWindow(): void {
     minHeight: 520,
     show: false,
     title: "Sutra",
-    backgroundColor: isMac ? "#00000000" : "#111113",
+    // The theme's own background, so a light window doesn't flash dark before the page paints.
+    backgroundColor: isMac ? "#00000000" : windowColors(prefs.theme).background,
     ...(isMac
       ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: TRAFFIC_LIGHTS, vibrancy: "sidebar" as const, visualEffectState: "active" as const }
       : {
@@ -169,7 +196,8 @@ function createMainWindow(): void {
           // corner (the sidebar and pane tops are drag regions), matching the frameless macOS look.
           autoHideMenuBar: true,
           titleBarStyle: "hidden" as const,
-          titleBarOverlay: { color: "#00000000", symbolColor: "#a2a2aa", height: 44 },
+          // Caption-button colours follow the app theme (applyWindowTheme updates them on a switch).
+          titleBarOverlay: { ...windowColors(prefs.theme).overlay, height: 44 },
         }),
     webPreferences: {
       preload: join(__dirname, "../preload/preload.cjs"),
@@ -186,8 +214,25 @@ function createMainWindow(): void {
     if (quitting) return;
     e.preventDefault(); // keep the renderer (recorder + pipeline) alive; detection keeps running
     win.hide();
+    trayHint();
   });
+  // Windows: signing out, restarting or shutting down closes Sutra — never held up by the hide-instead-of-
+  // close above, nor by the stop-the-recording-first wait in before-quit.
+  if (process.platform === "win32") win.on("session-end", () => { quitting = true; app.quit(); });
   win.on("closed", () => { mainWin = null; });
+  // A crashed renderer is reloaded; the pending-audio spool's launch recovery finishes its recording.
+  reloadOnCrash(win, () => onRecorderState({ status: "idle", error: "Sutra's window stopped unexpectedly — it's reopening and finishing the recording." }));
+  // ponytail: the window's warnings and errors go to <logs>/renderer.log (starts over past 1 MB), so the
+  // real cause behind a friendly "Something went wrong" can be found. Local only; never uploaded.
+  const logFile = join(app.getPath("logs"), "renderer.log");
+  win.webContents.on("console-message", (_e, level, message, line, source) => {
+    if (level < 2) return;
+    try {
+      mkdirSync(app.getPath("logs"), { recursive: true });
+      if (existsSync(logFile) && statSync(logFile).size > 1_000_000) rmSync(logFile, { force: true });
+      appendFileSync(logFile, `${new Date().toISOString()} ${level === 3 ? "ERROR" : "WARN"} ${message}${source ? ` (${source.split("/").pop()}:${line})` : ""}\n`);
+    } catch { /* logging must never break the app */ }
+  });
 
   // System-audio loopback for meeting capture: getDisplayMedia in the renderer is fulfilled with the
   // whole-system LOOPBACK audio and no picker. Electron requires a video source, which the renderer
@@ -204,20 +249,55 @@ function createMainWindow(): void {
           if (!screenPaneShown) { screenPaneShown = true; void shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"); }
           return callback({});
         }
+        // Refused requests fail in the renderer, which then records the microphone alone and says why.
+        const deny = (why: string) => {
+          console.warn(`[sutra] system audio unavailable (${process.platform}): ${why} — recording the microphone only`);
+          try { callback({}); } catch (e) { console.warn("[sutra] couldn't refuse the capture request:", e); }
+        };
         // Screenshots come from this video, so use the screen the call is on (not always the main one).
         // The screen the user picked for this recording wins; otherwise the one the call is on.
-        Promise.all([desktopCapturer.getSources({ types: ["screen"] }), chosenScreen ?? callScreenId()])
+        // No thumbnails: only the source is needed, and rendering one per screen is slow on Windows.
+        Promise.all([desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: 0, height: 0 } }), chosenScreen ?? callScreenId()])
           .then(([sources, id]) => {
-            const src = sources.find((s) => id != null && s.display_id === String(id)) ?? sources[0];
-            capturedScreen = src ? Number(src.display_id) || null : null;
-            callback(src ? { video: src, ...(request.audioRequested ? { audio: "loopback" as const } : {}) } : {});
+            const pick = pickScreenSource(sources, id, screen.getAllDisplays().map((d) => d.id));
+            capturedScreen = pick?.displayId ?? null;
+            // No screen at all: on Windows a locked or Remote Desktop session, a display driver without
+            // capture support, or capture blocked by policy.
+            if (!pick) return deny("no screen to capture");
+            // "loopback" keeps the call audible on this computer while it's captured ("loopbackWithMute"
+            // would silence it).
+            callback({ video: pick.source, ...(request.audioRequested ? { audio: "loopback" as const } : {}) });
           })
-          .catch(() => callback({}));
+          .catch((e) => deny(`couldn't list the screens (${String(e?.message ?? e)})`));
       },
       { useSystemPicker: false },
     );
   }
   load(win);
+}
+
+/** Windows/Linux: the caption buttons and the window background follow the app theme. */
+function applyWindowTheme(theme: "light" | "dark"): void {
+  const w = mainWin;
+  if (isMac || !w || w.isDestroyed()) return;
+  const c = windowColors(theme);
+  try { w.setTitleBarOverlay({ ...c.overlay, height: 44 }); } catch { /* no overlay on this window manager */ }
+  w.setBackgroundColor(c.background);
+}
+
+/** Windows 11 tucks new notification-area icons away under ^: the first time the window hides to the
+ *  tray, say once where Sutra went. */
+function trayHint(): void {
+  if (process.platform !== "win32" || prefs.trayHintShown || !tray) return;
+  prefs.trayHintShown = true;
+  savePrefs();
+  try {
+    tray.displayBalloon({
+      title: "Sutra is still running",
+      content: "It keeps watching for meetings from the notification area. Don't see its icon? Click ^ on the taskbar.",
+      iconType: "info",
+    });
+  } catch { /* notifications off */ }
 }
 
 function showMain(path?: string): void {
@@ -407,6 +487,7 @@ function onRecorderState(snap: RecorderSnapshot): void {
   if (snap.askProject && !recorder.askProject) showMain();
   if (snap.status !== "recording" && snap.status !== "starting" && recorder.status === "recording") chosenScreen = null;
   recorder = snap;
+  syncPowerSave(snap.status); // no sleeping mid-meeting, even with the window hidden in the tray
   // Hidden only for what was on screen then: a new recording or the end of note-writing shows it again.
   if (snap.status === "idle" || (snap.status === "starting" && prev !== "starting")) pillHidden = false;
   if (prev === "processing" && snap.status === "idle" && !snap.error) {
@@ -434,6 +515,14 @@ async function onDetection(up: TrackerUpdate): Promise<void> {
 // ---- tray --------------------------------------------------------------------------------------------
 
 function trayImage(): Electron.NativeImage {
+  // Windows: a multi-size .ico (16–64 px: the colour mark on its dark tile, readable on light and dark
+  // taskbars). Given the .ico's path, Electron loads the size that matches the tray's DPI from it.
+  // Built by scripts/gen-tray-icon.mjs; packaged as resources/tray/tray.ico (electron-builder.json).
+  if (process.platform === "win32") {
+    for (const p of [join(process.resourcesPath ?? "", "tray", "tray.ico"), join(__dirname, "../../build/tray/tray.ico")]) {
+      if (existsSync(p)) return nativeImage.createFromPath(p);
+    }
+  }
   // macOS: a black "Template" image the menu bar recolours for light/dark; elsewhere a white glyph.
   // Electron picks up the @2x variant next to each file automatically on HiDPI screens.
   const name = isMac ? "trayTemplate.png" : "tray-light.png";
@@ -496,6 +585,7 @@ function registerIpc(): void {
     savePrefs();
     nativeTheme.themeSource = t;
     if (isMac) mainWin?.setWindowButtonPosition(TRAFFIC_LIGHTS); // the appearance change resets them
+    else applyWindowTheme(t);
   });
   ipcMain.handle("sutra:apple:add", (_e, kind: unknown, items: unknown) => addToApple(kind, items));
   ipcMain.handle("sutra:capture:use", (_e, id: unknown) => {
@@ -505,6 +595,10 @@ function registerIpc(): void {
   ipcMain.handle("sutra:detection:get", () => ({ active: detection.active, visible: detection.visible && prefs.detectMeetings }));
   ipcMain.on("sutra:recorder:state", (_e, snap: RecorderSnapshot) => onRecorderState(snap ?? { status: "idle" }));
   // Notch island: take clicks only while the pointer is over it.
+  // Live assist: Copy in the pill (the suggested answer), without focusing any window.
+  ipcMain.on("sutra:pill:copy", (_e, text: unknown) => {
+    if (typeof text === "string" && text.trim()) clipboard.writeText(text.slice(0, 4000));
+  });
   ipcMain.on("sutra:pill:hover", (_e, on: boolean) => {
     if (pillWin && pillNotch()) pillWin.setIgnoreMouseEvents(!on, { forward: true });
   });
@@ -520,6 +614,8 @@ function registerIpc(): void {
       case "stop": stopRecording(); break;
       case "dismiss": detector.dismiss(); break;
       case "hide": pillHidden = true; pushPill(); break;
+      // "Record · <project> ⌄": the user clicked the chevron, so the app window opens its project picker.
+      case "pick": showMain("/live?pick=1"); break;
       case "open": {
         const cid = doneFlash?.conversationId ?? recorder.conversationId;
         doneFlash = null;
@@ -540,11 +636,18 @@ function registerIpc(): void {
 
   registerProjectFolderIpc();
   registerRecordingIpc();
+  registerAudioSpoolIpc(); // audio waiting to be transcribed, encrypted (electron/audioSpool.ts)
 
-  // The user's AI agent CLIs (Claude Code, Codex, Cursor, Gemini, Grok, Droid, Command Code) as the text engine.
+  // The user's AI agent CLIs (Claude Code, Codex, Cursor, Gemini, Grok, Droid, Command Code, OpenCode) as the text engine.
   ipcMain.handle("sutra:ai:detect", (_e, refresh?: boolean) => detectAgents(refresh === true));
-  ipcMain.handle("sutra:ai:run", (_e, id: AgentId, req: AgentRequest) => {
+  // The engine or model setting changed: stop skipping engines that failed a moment ago.
+  ipcMain.handle("sutra:ai:forget", () => forgetEngineFailures());
+  ipcMain.handle("sutra:ai:run", (e, id: AgentId, req: AgentRequest, opts?: { stream?: unknown }) => {
     if (!isAgentId(id)) throw new Error("unknown AI engine");
+    // A chat someone is watching (`stream` = the request id the window listens under): the answer so far
+    // goes back as `sutra:ai:delta` {rid, text}, at most every 50 ms, until the run ends.
+    const rid = isStreamId(opts?.stream) ? opts!.stream : null;
+    const delta = rid ? throttleLatest((text) => { if (!e.sender.isDestroyed()) e.sender.send("sutra:ai:delta", { rid, text }); }, 50) : null;
     const schema = req?.schema && typeof req.schema === "object" ? req.schema : undefined;
     // Only folders the user linked through the system picker; anything else is dropped.
     const workspace = grantedWorkspace(req?.workspace);
@@ -553,7 +656,9 @@ function registerIpc(): void {
     const frames = Array.isArray(im?.frames) ? im!.frames.filter((f) => typeof f?.name === "string" && /^[A-Za-z0-9_-]{1,16}$/.test(String(f?.label))).slice(0, 30) : [];
     const images = Number.isInteger(im?.session) && frames.length ? { session: im!.session, frames: frames.map((f) => ({ name: f.name, label: f.label })) } : undefined;
     return runAgent(id, { system: String(req?.system ?? ""), user: String(req?.user ?? ""), schema, model: typeof req?.model === "string" ? req.model : null,
-      ...(workspace.length ? { workspace } : {}), ...(images ? { images } : {}) });
+      priority: req?.priority === "interactive" ? "interactive" : "background",
+      ...(workspace.length ? { workspace } : {}), ...(images ? { images } : {}) }, delta ? (t) => delta.push(t) : undefined)
+      .finally(() => delta?.close());
   });
 
   // On-device speech: transcription + speaker separation (electron/speech/*, runs in a utility process).
@@ -564,12 +669,24 @@ function registerIpc(): void {
   ipcMain.handle("sutra:stt:delete", (_e, id: string) => deleteSpeechModel(String(id)));
   ipcMain.handle("sutra:stt:transcribe", (_e, wav: ArrayBuffer, opts: { model?: unknown; language?: unknown; speakers?: unknown }) =>
     transcribeSpeech(wav, { model: String(opts?.model ?? ""), language: typeof opts?.language === "string" ? opts.language : null, speakers: opts?.speakers !== false }));
+  // Record was pressed: load the model now so the first window doesn't wait for it.
+  ipcMain.handle("sutra:stt:warm", (_e, opts: { model?: unknown; language?: unknown }) =>
+    warmSpeech({ model: String(opts?.model ?? ""), language: typeof opts?.language === "string" ? opts.language : null }));
 
   ipcMain.handle("sutra:permissions:get", () => ({
     microphone: isMac || process.platform === "win32" ? systemPreferences.getMediaAccessStatus("microphone") : "granted",
     screen: isMac ? systemPreferences.getMediaAccessStatus("screen") : "granted",
   }));
   ipcMain.handle("sutra:permissions:request", async (_e, kind: "microphone" | "screen") => {
+    if (process.platform === "win32") {
+      if (kind !== "microphone") return true; // screen capture needs no permission on Windows
+      // Windows never asks an app: microphone access is a switch in Settings → Privacy & security →
+      // Microphone ("Let desktop apps access your microphone"). Open that page when it's off.
+      const status = systemPreferences.getMediaAccessStatus("microphone");
+      const blocked = status === "denied" || status === "restricted";
+      if (blocked) await shell.openExternal("ms-settings:privacy-microphone").catch(() => {});
+      return !blocked;
+    }
     if (!isMac) return true;
     if (kind === "microphone") return systemPreferences.askForMediaAccess("microphone");
     await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
@@ -613,15 +730,50 @@ async function initAutoUpdate(): Promise<void> {
   }
 }
 
-if (!app.requestSingleInstanceLock()) {
+/** The smoke check (see SMOKE): open the encrypted database and load the speech runtime in a speech
+ *  process, print the result, exit 0/1. Nothing else starts. */
+async function smokeRun(): Promise<void> {
+  const watchdog = setTimeout(() => { console.error("[sutra] smoke check timed out"); app.exit(2); }, 180_000);
+  const dir = app.getPath("userData");
+  const result = await runSmoke({
+    database: () => checkDatabase(dir, (o) => openDesktopStorage(o)),
+    speech: () => probeSpeechRuntime(),
+  }, { versions: { app: app.getVersion(), electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node } });
+  const line = JSON.stringify(result);
+  process.stdout.write(`${line}\n`);
+  const out = smokeOutFile(process.argv, process.env);
+  if (out) { try { writeFileSync(out, `${line}\n`); } catch (e) { console.error("[sutra] couldn't write the smoke result:", e); } }
+  await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => {});
+  clearTimeout(watchdog);
+  app.exit(result.ok ? 0 : 1);
+}
+
+if (SMOKE) {
+  installCrashGuards();
+  void app.whenReady().then(smokeRun).catch((e) => { console.error("[sutra] smoke check failed:", e); app.exit(1); });
+} else if (!app.requestSingleInstanceLock() || QUIT_REQUEST) {
+  // Another Sutra is running (it got our arguments — `--quit` makes it quit), or there's nothing to quit.
   app.quit();
 } else {
-  app.on("second-instance", () => showMain());
+  installCrashGuards(); // log uncaught main-process errors instead of dying mid-recording
+  // A second launch shows the window; `Sutra --quit` (the Windows installer, which otherwise can only
+  // force-kill a Sutra hidden in the tray) quits the normal way — the recording is stopped and saved first.
+  app.on("second-instance", (_e, argv) => { if (argv.includes("--quit")) app.quit(); else showMain(); });
 
   app.whenReady().then(() => {
     session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === "media" || permission === "notifications"));
+    // Never Electron's default menu: its View → Force Reload sits on ⇧⌘R / Ctrl+Shift+R, Sutra's record
+    // shortcut, and reloaded the window mid-recording (desktopShell.ts appMenuTemplate). macOS: Sutra's
+    // own menu (app menu, Edit, Window; View with the developer tools in dev builds). Windows/Linux: none
+    // in the installed app (its window draws its own top bar; text fields still copy and paste); the same
+    // menu, with View, in `npm run dev`.
+    Menu.setApplicationMenu(isMac || !app.isPackaged ? Menu.buildFromTemplate(appMenuTemplate({ mac: isMac, dev: !app.isPackaged })) : null);
+    // macOS/Linux shutdown or log-out: quit at once, without the stop-the-recording-first wait below
+    // (which would hold the shutdown up). Windows: the main window's session-end does the same.
+    powerMonitor.on("shutdown", () => { quitting = true; });
     loadPrefs();
     void userPath(); // resolve the login-shell PATH once, up front, so Record never waits on it
+    warmUpAgents(); // probe the chosen AI engines now (in the background), so the first notes job doesn't wait
     const dbError = initDesktopStorage();
     if (dbError) dialog.showErrorBox("Sutra can't open its database", dbError);
     if (isMac && !app.isPackaged) {
@@ -663,4 +815,6 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => {
     // Windows are hidden, not closed, until quit — nothing to do here.
   });
+  // Last step of a quit: checkpoint the database's WAL into sutra.db and close it.
+  app.on("will-quit", () => { void closeDesktopStorage(); });
 }

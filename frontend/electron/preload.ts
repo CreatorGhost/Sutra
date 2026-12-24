@@ -3,6 +3,7 @@
 // APIs. The SQLCipher key never crosses this bridge (only SQL + rows do). The renderer-side types live
 // in src/desktop/bridge.ts.
 import { contextBridge, ipcRenderer } from "electron";
+import { deltaRouter } from "../src/shared/agentStream";
 
 type Unsub = () => void;
 function listen<T>(channel: string, cb: (v: T) => void): Unsub {
@@ -11,12 +12,22 @@ function listen<T>(channel: string, cb: (v: T) => void): Unsub {
   return () => ipcRenderer.removeListener(channel, h);
 }
 
+// Streamed answers: one listener for every run that asked for its text as it's written; each run's
+// `sutra:ai:delta` messages go to its own callback, which is dropped when the run ends.
+const deltas = deltaRouter();
+ipcRenderer.on("sutra:ai:delta", (_e, m: unknown) => deltas.dispatch(m));
+function runAi(id: string, req: unknown, onDelta?: unknown) {
+  if (typeof onDelta !== "function") return ipcRenderer.invoke("sutra:ai:run", id, req);
+  const rid = deltas.open((text) => (onDelta as (t: string) => void)(text));
+  return ipcRenderer.invoke("sutra:ai:run", id, req, { stream: rid }).finally(() => deltas.close(rid));
+}
+
 contextBridge.exposeInMainWorld(
   "sutraDesktop",
   Object.freeze({
     isDesktop: true as const,
     platform: process.platform,
-    db: (op: "q" | "run" | "exec" | "persist", sql: string, params: unknown[]) =>
+    db: (op: "q" | "run" | "exec" | "persist" | "batch", sql: string, params: unknown[]) =>
       ipcRenderer.invoke("sutra:db", op, sql, params),
     detection: Object.freeze({
       get: () => ipcRenderer.invoke("sutra:detection:get"),
@@ -27,9 +38,11 @@ contextBridge.exposeInMainWorld(
     }),
     pill: Object.freeze({
       onState: (cb: (s: unknown) => void) => listen("sutra:pill:state", cb),
-      action: (type: "record" | "stop" | "dismiss" | "open" | "hide") => ipcRenderer.send("sutra:pill:action", { type }),
+      action: (type: "record" | "stop" | "dismiss" | "open" | "hide" | "pick") => ipcRenderer.send("sutra:pill:action", { type }),
       resize: (width: number) => ipcRenderer.send("sutra:pill:resize", width),
       hover: (on: boolean) => ipcRenderer.send("sutra:pill:hover", on === true),
+      // Live assist: the pill's Copy, through main (the pill never takes focus from the call).
+      copy: (text: string) => ipcRenderer.send("sutra:pill:copy", typeof text === "string" ? text : ""),
     }),
     prefs: Object.freeze({
       get: () => ipcRenderer.invoke("sutra:prefs:get"),
@@ -50,7 +63,9 @@ contextBridge.exposeInMainWorld(
     }),
     ai: Object.freeze({
       detect: (refresh?: boolean) => ipcRenderer.invoke("sutra:ai:detect", refresh === true),
-      run: (id: string, req: unknown) => ipcRenderer.invoke("sutra:ai:run", id, req),
+      // `onDelta`: the answer so far, as the engine writes it ("" = it started over).
+      run: (id: string, req: unknown, onDelta?: (raw: string) => void) => runAi(id, req, onDelta),
+      forget: () => ipcRenderer.invoke("sutra:ai:forget"),
     }),
     stt: Object.freeze({
       status: () => ipcRenderer.invoke("sutra:stt:status"),
@@ -58,6 +73,7 @@ contextBridge.exposeInMainWorld(
       cancel: () => ipcRenderer.invoke("sutra:stt:cancel"),
       remove: (id: string) => ipcRenderer.invoke("sutra:stt:delete", id),
       transcribe: (wav: ArrayBuffer, opts: unknown) => ipcRenderer.invoke("sutra:stt:transcribe", wav, opts),
+      warm: (opts: unknown) => ipcRenderer.invoke("sutra:stt:warm", opts),
       onProgress: (cb: (p: unknown) => void) => listen("sutra:stt:progress", cb),
     }),
     mcp: Object.freeze({
@@ -106,6 +122,19 @@ contextBridge.exposeInMainWorld(
       readKept: (cid: number, name: string) => ipcRenderer.invoke("sutra:media:readKept", cid, name),
       deleteKept: (cid: number, name?: string) => ipcRenderer.invoke("sutra:media:deleteKept", cid, name),
       deleteSession: (sid: number) => ipcRenderer.invoke("sutra:media:deleteSession", sid),
+    }),
+    // Audio waiting to be transcribed, kept encrypted until it is (electron/audioSpoolIpc.ts).
+    spool: Object.freeze({
+      begin: (sid: number, kind: string) => ipcRenderer.invoke("sutra:spool:begin", sid, kind),
+      partial: (sid: number, w: number, part: number, startMs: number, rate: number, pcm: Uint8Array) => ipcRenderer.invoke("sutra:spool:partial", sid, w, part, startMs, rate, pcm),
+      commit: (sid: number, w: number, entries: unknown[]) => ipcRenderer.invoke("sutra:spool:commit", sid, w, entries),
+      update: (id: string, patch: unknown) => ipcRenderer.invoke("sutra:spool:update", id, patch),
+      remove: (ids: string[]) => ipcRenderer.invoke("sutra:spool:remove", ids),
+      markStopped: (sid: number) => ipcRenderer.invoke("sutra:spool:stopped", sid),
+      dropSession: (sid: number) => ipcRenderer.invoke("sutra:spool:dropSession", sid),
+      list: (sid?: number) => ipcRenderer.invoke("sutra:spool:list", sid),
+      read: (id: string) => ipcRenderer.invoke("sutra:spool:read", id),
+      readPartials: (sid: number, w: number) => ipcRenderer.invoke("sutra:spool:readPartials", sid, w),
     }),
     // Code folders linked to projects (electron/projectFolders.ts).
     folders: Object.freeze({

@@ -12,7 +12,7 @@
 // first (<file>.sutra-backup-<time>), and return exactly what was written so the UI can show it.
 import { app } from "electron";
 import { existsSync } from "node:fs";
-import { chmod, copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -20,6 +20,7 @@ import {
   snippetFor, tomlServerToken, upsertTomlServer, type ConfigFormat, type ServerSpec,
 } from "./mcpConfig";
 import { findBinary, runProcess } from "./proc";
+import { renameRetry } from "./fsRetry";
 
 export type McpClientId = "claude-code" | "codex" | "cursor" | "gemini" | "claude-desktop";
 
@@ -137,7 +138,8 @@ async function writeConfig(path: string, text: string): Promise<void> {
   const mode = await stat(path).then((s) => s.mode & 0o777, () => 0o600);
   const tmp = `${path}.sutra-tmp-${process.pid}`;
   await writeFile(tmp, text, { mode });
-  await rename(tmp, path);
+  // Windows: the tool may have its config open right now (or an indexer may); retried for a moment.
+  await renameRetry(tmp, path);
 }
 
 async function claudeCli(): Promise<string> {

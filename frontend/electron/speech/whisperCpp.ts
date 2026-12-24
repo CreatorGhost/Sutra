@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseWhisperJson, whisperArgs, whisperLanguageArgs, type LocalSegment } from "../../src/shared/localModels";
 import { findBinary, runProcess } from "../proc";
+import { asciiWorkingDir, nativePath } from "./paths";
 
 export const findWhisperCli = () => findBinary(["whisper-cli", "whisper-cpp"]);
 
@@ -19,8 +20,12 @@ export async function transcribeWhisperCpp(wav: ArrayBuffer, o: { modelPath: str
   const wavPath = `${base}.wav`;
   try {
     await writeFile(wavPath, Buffer.from(wav), { mode: 0o600 });
-    const args = whisperArgs({ modelPath: o.modelPath, wavPath, outPrefix: base, ...whisperLanguageArgs(o.language), threads: Math.max(2, Math.min(8, cpus().length - 1)) });
-    const r = await runProcess(bin, args, { timeoutMs: 10 * 60 * 1000 });
+    // Windows: whisper-cli reads its arguments in the ANSI code page, so a path with other characters (a
+    // user named "Ädität") is given relative to a working directory above that part (paths.ts).
+    const cwd = asciiWorkingDir([o.modelPath, wavPath, `${base}.json`], process.platform);
+    const arg = (p: string) => (cwd ? nativePath(p, cwd, process.platform) : p);
+    const args = whisperArgs({ modelPath: arg(o.modelPath), wavPath: arg(wavPath), outPrefix: arg(base), ...whisperLanguageArgs(o.language), threads: Math.max(2, Math.min(8, cpus().length - 1)) });
+    const r = await runProcess(bin, args, { timeoutMs: 10 * 60 * 1000, ...(cwd ? { cwd } : {}) });
     if (r.timedOut) throw new Error("Local transcription timed out — try a smaller model.");
     const json = await readFile(`${base}.json`, "utf8").catch(() => null);
     if (!json) throw new Error(`whisper.cpp failed: ${(r.stderr || r.stdout).trim().split("\n").slice(-2).join(" ").slice(0, 300)}`);

@@ -3,11 +3,13 @@ import {
   AutoStop, DetectionTracker,
   appFromBundleId,
   appName,
+  browserFromWindowTitle,
   bundlePath,
   macAppCandidates,
   detectMeeting,
   parsePactlSourceOutputs,
   parseUrlList,
+  parseTasklistCsv,
   parseWindowsMicRegistry,
   serviceForUrl,
 } from "../meetingRules";
@@ -271,5 +273,57 @@ describe("platform parsers", () => {
   it("pulls URLs out of osascript list output", () => {
     expect(parseUrlList("https://meet.google.com/abc-defg-hij, https://github.com/x, missing value"))
       .toEqual(["https://meet.google.com/abc-defg-hij", "https://github.com/x"]);
+  });
+});
+
+describe("Windows: browsers on the mic, window titles, tasklist", () => {
+  const chrome = { name: "Google Chrome", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" };
+  const edge = { name: "Microsoft Edge", path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" };
+
+  it("names the browser from its window title", () => {
+    expect(browserFromWindowTitle("Meet - abc-defg-hij - Google Chrome")).toBe("Google Chrome");
+    // Edge puts a zero-width space in its name, and the profile before it.
+    expect(browserFromWindowTitle("Meeting with Priya | Microsoft Teams and 2 more pages - Work - Microsoft\u200b Edge")).toBe("Microsoft Edge");
+    expect(browserFromWindowTitle("Zoom Meeting — Mozilla Firefox")).toBe("Firefox");
+    expect(browserFromWindowTitle("Whereby — Mozilla Firefox Private Browsing")).toBe("Firefox");
+    expect(browserFromWindowTitle("Inbox - Brave")).toBe("Brave Browser");
+    expect(browserFromWindowTitle("Meet - abc-defg-hij")).toBeNull(); // macOS titles never say
+    expect(browserFromWindowTitle("Zoom Meeting")).toBeNull();
+  });
+
+  it("a browser holding the mic is a call only with a meeting window open — reported under the service", () => {
+    const win = { browserNeedsService: true };
+    // Voice typing in Chrome: no meeting anywhere → no call.
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Google Docs - Google Chrome" }] })).toBeNull();
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Meet - abc-defg-hij - Google Chrome" }] }))
+      .toMatchObject({ app: "Google Chrome", service: "Google Meet", source: "mic", key: "Google Chrome|Google Meet" });
+    expect(detectMeeting({ ...win, micConsumers: [edge], windows: [{ title: "Meeting with Priya | Microsoft Teams - Work - Microsoft\u200b Edge" }] }))
+      .toMatchObject({ app: "Microsoft Edge", service: "Microsoft Teams", source: "mic" });
+    // Another browser's meeting doesn't make Chrome's mic use a call (that one is reported by its title alone).
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Meet - abc-defg-hij — Mozilla Firefox" }] }))
+      .toMatchObject({ app: "Firefox", service: "Google Meet", source: "window" });
+    // A meeting window whose owner the title doesn't name (an installed web app) still counts.
+    expect(detectMeeting({ ...win, micConsumers: [chrome], windows: [{ title: "Meet - abc-defg-hij" }] }))
+      .toMatchObject({ app: "Google Chrome", service: "Google Meet", source: "mic" });
+    // Call apps are unaffected.
+    expect(detectMeeting({ ...win, micConsumers: [{ name: "Zoom", path: "C:\\Users\\me\\AppData\\Roaming\\Zoom\\bin\\Zoom.exe" }] }))
+      .toMatchObject({ app: "Zoom", service: "Zoom", source: "mic" });
+    // Off (macOS, Linux): unchanged — the browser on the mic is reported as before.
+    expect(detectMeeting({ micConsumers: [chrome] })).toMatchObject({ app: "Google Chrome", source: "mic" });
+  });
+
+  it("a meeting seen only in a window title carries the browser showing it", () => {
+    expect(detectMeeting({ windows: [{ title: "Meet - abc-defg-hij - Google Chrome" }] }))
+      .toMatchObject({ app: "Google Chrome", service: "Google Meet", source: "window" });
+    expect(detectMeeting({ windows: [{ title: "Zoom Meeting - Microsoft\u200b Edge" }] }))
+      .toMatchObject({ app: "Microsoft Edge", service: "Zoom" });
+    expect(detectMeeting({ windows: [{ title: "Zoom Meeting" }] })).toMatchObject({ app: "Zoom", service: "Zoom" });
+    expect(detectMeeting({ windows: [{ title: "Meet - abc-defg-hij" }] })).toMatchObject({ app: "Browser", service: "Google Meet" });
+  });
+
+  it("parses tasklist CSV output (and its no-match notice)", () => {
+    expect(parseTasklistCsv('"CptHost.exe","8120","Console","1","24,512 K"\r\n"Zoom.exe","7000","Console","1","180,000 K"\r\n')).toEqual(["CptHost.exe", "Zoom.exe"]);
+    expect(parseTasklistCsv("INFO: No tasks are running which match the specified criteria.\r\n")).toEqual([]);
+    expect(detectMeeting({ processes: parseTasklistCsv('"CptHost.exe","8120","Console","1","24,512 K"') })).toMatchObject({ app: "Zoom", source: "process" });
   });
 });

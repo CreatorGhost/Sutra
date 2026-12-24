@@ -13,6 +13,12 @@ export interface RunResult {
   changes: number;
 }
 
+/** One statement of an atomic batch (see StorageProvider.batch). */
+export interface BatchStatement {
+  sql: string;
+  params?: any[];
+}
+
 /**
  * The single persistence contract. The desktop (better-sqlite3) adapter and the renderer IPC proxy
  * both satisfy it. Methods mirror db.ts's exported functions one-for-one.
@@ -28,4 +34,9 @@ export interface StorageProvider {
   exec(sql: string): Promise<void>;
   /** Flush any in-memory store to durable storage (no-op where writes are already durable). */
   persist(): Promise<void>;
+  /** Run writes atomically, in order, in ONE transaction (and, on desktop, one IPC round trip and one
+   *  commit): all land or none do. `changes` is the total affected-row count. */
+  batch(statements: BatchStatement[]): Promise<{ changes: number }>;
+  /** Flush and close (desktop: checkpoint the WAL so sutra.db is self-contained). Optional. */
+  close?(): Promise<void>;
 }

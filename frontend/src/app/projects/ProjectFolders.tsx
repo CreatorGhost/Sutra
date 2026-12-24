@@ -11,6 +11,7 @@ import { desktop } from "../../desktop/bridge";
 import type { ProjectTerm } from "../../local/repo";
 import { hasAgentFile, isAgentFile, type FillSuggestion, type FolderScan } from "../../shared/projectFolders";
 import { Switch, friendlyError } from "../ui";
+import { revealLabel } from "../platform";
 import { addTerm } from "./model";
 
 type Act = (fn: () => Promise<unknown>, done?: string) => Promise<void>;
@@ -43,7 +44,7 @@ export function ProjectFolders({ pid, project, act, onBrief, notify }: {
     return (
       <section className="sec">
         <div className="sec-head"><h2>Code</h2></div>
-        <p className="lead">Link this project's code folders from Sutra on your Mac. Then Ask can look at the code too — here as well, when your phone is paired.</p>
+        <p className="lead">Link this project's code folders from Sutra on your computer. Then Ask can look at the code too — here as well, when your phone is paired.</p>
       </section>
     );
   }
@@ -120,7 +121,7 @@ export function ProjectFolders({ pid, project, act, onBrief, notify }: {
                   <div className="folder-files">
                     {s.files.length === 0 && <span className="faint">No README or agent instructions found</span>}
                     {s.files.map((f) => (
-                      <button key={f.rel} className={`file-chip${isAgentFile(f.rel) ? " agent" : ""}`} title={`Show ${f.rel} in Finder`}
+                      <button key={f.rel} className={`file-chip${isAgentFile(f.rel) ? " agent" : ""}`} title={`${revealLabel()}: ${f.rel}`}
                         onClick={() => void desktop!.folders!.reveal(path, f.rel)}>
                         <FileText size={12} /> {f.rel}
                       </button>
@@ -139,7 +140,7 @@ export function ProjectFolders({ pid, project, act, onBrief, notify }: {
                   </div>
                 )}
               </div>
-              {ok && <button className="icon-btn ghost sm" aria-label={`Show ${s.name} in Finder`} title="Show in Finder" onClick={() => void desktop!.folders!.reveal(path)}><FolderOpen size={15} /></button>}
+              {ok && <button className="icon-btn ghost sm" aria-label={`${revealLabel()}: ${s.name}`} title={revealLabel()} onClick={() => void desktop!.folders!.reveal(path)}><FolderOpen size={15} /></button>}
               <button className="icon-btn ghost sm" aria-label={`Unlink ${s?.name ?? path}`} title="Unlink" onClick={() => void unlink(path)}><X size={15} /></button>
             </div>
           );

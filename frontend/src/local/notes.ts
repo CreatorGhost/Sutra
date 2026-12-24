@@ -6,6 +6,9 @@ import type { Provider } from "../providers/provider";
 import { ASK_MEETING_SCHEMA, ASK_MEETING_SYSTEM, NOTES_DETAILED_SCHEMA, NOTES_DETAILED_SYSTEM } from "./aiPrompts";
 import * as repo from "./repo";
 import { speakerName } from "./speakers";
+import { PROMPT_TRANSCRIPT_CAP, fitTranscript, focusTranscript } from "./util";
+import { questionWords } from "./chat";
+import { prioritized } from "./priority";
 
 export type NoteStyle = "brief" | "detailed";
 export const NOTE_STYLES: Record<NoteStyle, string> = { brief: "Brief", detailed: "Detailed" };
@@ -18,7 +21,13 @@ export interface DetailedNotes {
   action_items: { text: string; owner: string | null }[];
   open_questions: string[];
   next_steps: string[];
+  /** Lines of a very long meeting that didn't fit in the request (0 / absent = the whole transcript was
+   *  read), so the UI can say the notes may miss part of the middle. */
+  omitted_lines?: number;
 }
+
+/** Ask reads this much transcript; a longer meeting sends the lines that matter to the question. */
+export const ASK_TRANSCRIPT_CAP = 60_000;
 
 type Detail = NonNullable<Awaited<ReturnType<typeof repo.conversationDetail>>>;
 
@@ -30,19 +39,16 @@ export function offsetClock(ms: number): string {
 }
 export const tsMs = (ts: unknown) => { const s = String(ts ?? ""); return s ? Date.parse(s.includes("T") ? s : s.replace(" ", "T") + "Z") : NaN; };
 
-/** Transcript as "Name: text" lines ("[12:34] Name: text" given the meeting's start), capped so a very
- *  long meeting still fits one request. */
-export function transcriptText(turns: any[], maxChars = 90000, startMs = NaN): string {
+/** Transcript as "Name: text" lines ("[12:34] Name: text" given the meeting's start). */
+export function transcriptLines(turns: any[], startMs = NaN): string[] {
   const at = (t: any) => { const a = tsMs(t.abs_start); return Number.isFinite(startMs) && Number.isFinite(a) ? `[${offsetClock(a - startMs)}] ` : ""; };
-  const lines = turns.map((t) => `${at(t)}${speakerName(t)}${t.is_me || t.session_speaker_label === "me" ? " (me)" : ""}: ${String(t.text ?? "").trim()}`);
-  let text = lines.join("\n");
-  if (text.length > maxChars) {
-    // Keep the start and the end — decisions and next steps cluster at the end of meetings.
-    const head = text.slice(0, Math.floor(maxChars * 0.6));
-    const tail = text.slice(-Math.floor(maxChars * 0.4));
-    text = `${head}\n[… middle of the meeting omitted for length …]\n${tail}`;
-  }
-  return text;
+  return turns.map((t) => `${at(t)}${speakerName(t)}${t.is_me || t.session_speaker_label === "me" ? " (me)" : ""}: ${String(t.text ?? "").trim()}`);
+}
+
+/** The transcript, capped so a very long meeting still fits one request: overlong lines are shortened,
+ *  then the middle is left out with a marker that says how many lines (see fitTranscript). */
+export function transcriptText(turns: any[], maxChars = PROMPT_TRANSCRIPT_CAP, startMs = NaN): string {
+  return fitTranscript(transcriptLines(turns, startMs), maxChars).text;
 }
 
 /** Detailed notes for a meeting — cached; generated on first request (or when `force`). */
@@ -54,8 +60,9 @@ export async function detailedNotes(cid: number, provider: Provider, force = fal
   const d = await repo.conversationDetail(cid);
   if (!d || !d.turns.length) throw new Error("This meeting has no transcript yet.");
   const date = String(d.conversation.started_at ?? "").slice(0, 10);
-  const user = (date ? `Meeting date: ${date}.\n\n` : "") + transcriptText(d.turns);
-  const out = (await provider.extract(NOTES_DETAILED_SCHEMA, NOTES_DETAILED_SYSTEM, user)) as DetailedNotes;
+  const fit = fitTranscript(transcriptLines(d.turns), PROMPT_TRANSCRIPT_CAP);
+  const user = (date ? `Meeting date: ${date}.\n\n` : "") + fit.text;
+  const out = (await prioritized(provider, "interactive").extract(NOTES_DETAILED_SCHEMA, NOTES_DETAILED_SYSTEM, user)) as DetailedNotes;
   const clean: DetailedNotes = {
     overview: String(out?.overview ?? ""),
     topics: Array.isArray(out?.topics) ? out.topics : [],
@@ -63,13 +70,16 @@ export async function detailedNotes(cid: number, provider: Provider, force = fal
     action_items: Array.isArray(out?.action_items) ? out.action_items : [],
     open_questions: Array.isArray(out?.open_questions) ? out.open_questions : [],
     next_steps: Array.isArray(out?.next_steps) ? out.next_steps : [],
+    ...(fit.omittedLines ? { omitted_lines: fit.omittedLines } : {}),
   };
   await repo.setNotes(cid, "detailed", clean);
   return clean;
 }
 
-/** Answer a question about ONE meeting from its notes + transcript. */
-export async function askMeeting(cid: number, question: string, provider: Provider, history: { q: string; a: string }[] = []): Promise<string> {
+/** Answer a question about ONE meeting from its notes + transcript. `onDelta`: the answer so far while
+ *  it's written (engines that stream; "" when one starts over). */
+export async function askMeeting(cid: number, question: string, provider: Provider, history: { q: string; a: string }[] = [],
+                                 onDelta?: (textSoFar: string) => void): Promise<string> {
   question = question.trim();
   if (!question) return "";
   const d = await repo.conversationDetail(cid);
@@ -94,11 +104,11 @@ export async function askMeeting(cid: number, question: string, provider: Provid
   const added = (await repo.meetingAdditions(cid).catch(() => []))
     .map((a) => (a.question ? `- (${a.question}) ${a.content}` : `- ${a.content}`)).join("\n").slice(0, 12000);
   const user = `# Notes\n${notes}\n\n` + (added ? `# Added to this meeting by the user\n${added}\n\n` : "") +
-    (seen.length ? `# On screen during the meeting (from screenshots)\n${seen.map((s) => `- ${s}`).join("\n")}\n\n` : "") + `# Transcript\n${transcriptText(d.turns, 60000, startMs)}\n\n` +
+    (seen.length ? `# On screen during the meeting (from screenshots)\n${seen.map((s) => `- ${s}`).join("\n")}\n\n` : "") + `# Transcript\n${focusTranscript(transcriptLines(d.turns, startMs), questionWords([question, ...history.slice(-1).map((h) => h.q)].join(" ")), ASK_TRANSCRIPT_CAP).text}\n\n` +
     (prior ? `# Earlier questions\n${prior}\n\n` : "") + `# Question\n${question}`;
   // A meeting in a project with linked code folders: the agent may read them too (read-only).
   const scope = await repo.askScopeForConversation(cid).catch(() => null);
-  const out = await provider.chat(ASK_MEETING_SCHEMA, ASK_MEETING_SYSTEM, user, scope);
+  const out = await prioritized(provider, "interactive").chat(ASK_MEETING_SCHEMA, ASK_MEETING_SYSTEM, user, onDelta ? { ...scope, onDelta } : scope);
   return String(out?.answer ?? "").trim() || "I couldn't find that in this meeting.";
 }
 
@@ -141,7 +151,7 @@ export function notesToMarkdown(d: Pick<Detail, "conversation" | "memory" | "act
 
 /** One turn of a meeting's chat: the question and the answer (or the error) are saved with the meeting,
  *  and the last few exchanges are the context for the next question. */
-export async function chatMeeting(cid: number, question: string, provider: Provider): Promise<{ question: repo.ChatMessage; answer: repo.ChatMessage }> {
+export async function chatMeeting(cid: number, question: string, provider: Provider, onDelta?: (textSoFar: string) => void): Promise<{ question: repo.ChatMessage; answer: repo.ChatMessage }> {
   question = question.trim();
   if (!question) throw new Error("Ask a question first.");
   const earlier = await repo.listMeetingChat(cid);
@@ -152,7 +162,7 @@ export async function chatMeeting(cid: number, question: string, provider: Provi
   }
   const q = await repo.addMeetingChat(cid, { role: "user", content: question });
   try {
-    const text = await askMeeting(cid, question, provider, history);
+    const text = await askMeeting(cid, question, provider, history, onDelta);
     return { question: q, answer: await repo.addMeetingChat(cid, { role: "assistant", content: text, question }) };
   } catch (e: any) {
     return { question: q, answer: await repo.addMeetingChat(cid, { role: "assistant", content: String(e?.message ?? e), question, error: true }) };

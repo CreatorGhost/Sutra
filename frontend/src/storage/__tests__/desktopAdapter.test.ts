@@ -153,3 +153,25 @@ describe("adapt() — wraps an externally-opened DB", () => {
     expect(await s.q("SELECT v FROM t WHERE id=?", [1])).toEqual([{ v: "hi" }]);
   });
 });
+
+describe("batch() — atomic writes", () => {
+  it("runs every statement in one transaction and rolls all back when one fails", async () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+    const s = adapt(db as any);
+    expect(await s.batch([{ sql: "INSERT INTO t(v) VALUES(?)", params: ["a"] }, { sql: "INSERT INTO t(v) VALUES(?)", params: ["b"] }])).toEqual({ changes: 2 });
+    await expect(s.batch([{ sql: "INSERT INTO t(v) VALUES(?)", params: ["c"] }, { sql: "INSERT INTO t(v) VALUES(?)", params: [null] }])).rejects.toThrow();
+    expect((await s.q<any>("SELECT v FROM t ORDER BY id")).map((r) => r.v)).toEqual(["a", "b"]);
+  });
+
+  it("works without better-sqlite3's transaction helper (BEGIN/COMMIT/ROLLBACK)", async () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+    const bare = { prepare: (x: string) => db.prepare(x), exec: (x: string) => db.exec(x), pragma: (x: string, o?: any) => db.pragma(x, o), close: () => db.close() };
+    const s = adapt(bare as any);
+    await expect(s.batch([{ sql: "INSERT INTO t(v) VALUES('x')" }, { sql: "INSERT INTO t(v) VALUES(NULL)" }])).rejects.toThrow();
+    expect(await s.q("SELECT * FROM t")).toEqual([]);
+    await s.batch([{ sql: "INSERT INTO t(v) VALUES('y')" }]);
+    expect(await s.q<any>("SELECT v FROM t")).toEqual([{ v: "y" }]);
+  });
+});

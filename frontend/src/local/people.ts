@@ -2,6 +2,7 @@ import { findPersonByName, getSettings, insertPerson, minutesFor, relabelSpeaker
 import { meanVector } from "./util";
 import { isFullTextEngine, resolveProvider } from "../providers";
 import { generateMinutes } from "./minutes";
+import { prioritized } from "./priority";
 
 /** "This is me" / name labeling. Maps a session's speaker (cloud label or voiceprint cluster) to a
  *  person, then LEARNS that person's voiceprint from the labeled turns so future sessions auto-tag them
@@ -40,8 +41,37 @@ export async function relabelSpeaker(sessionId: number, label: string, opts: { p
   // Minutes refresh runs in the BACKGROUND (fire-and-forget) so the rename registers INSTANTLY — the
   // re-map above is what the UI shows right away; the cloud minutes refresh (real name into
   // attendees/owners/discussion) lands a moment later. Self-swallowing & never blocks the rename.
-  void regenerateMinutesAfterNaming(sessionId);
+  // While the session is held (extraction naming several speakers) it's one refresh at the end, or none.
+  requestMinutesRegen(sessionId);
   return { session_id: sessionId, label, person_id: personId };
+}
+
+// Coalescing: extraction can name several speakers in a row, and each rename would queue a full minutes
+// regeneration (an AI call each). A hold collects them into at most one, run when the last hold on the
+// session is released — or none, when the holder is about to (re)write the minutes itself.
+const regenHolds = new Map<number, { depth: number; wanted: boolean; skip: boolean }>();
+
+/** Hold minutes refreshes for a session; returns the release (idempotent). `skip`: the holder will write
+ *  the minutes itself, so a rename during the hold triggers no refresh at all. */
+export function holdMinutesRegen(sessionId: number, opts: { skip?: boolean } = {}): () => void {
+  const h = regenHolds.get(sessionId) ?? { depth: 0, wanted: false, skip: false };
+  h.depth++;
+  if (opts.skip) h.skip = true;
+  regenHolds.set(sessionId, h);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (--h.depth > 0) return;
+    regenHolds.delete(sessionId);
+    if (h.wanted && !h.skip) void regenerateMinutesAfterNaming(sessionId);
+  };
+}
+
+function requestMinutesRegen(sessionId: number): void {
+  const h = regenHolds.get(sessionId);
+  if (h) { h.wanted = true; return; }
+  void regenerateMinutesAfterNaming(sessionId);
 }
 
 /** Re-run minutes for any conversation in this session that already has a minutes row, so a name added
@@ -55,7 +85,7 @@ async function regenerateMinutesAfterNaming(sessionId: number): Promise<void> {
     const provider = resolveProvider(settings);
     if (!isFullTextEngine(provider)) return;
     for (const cid of await sessionConversationIds(sessionId)) {
-      try { if (await minutesFor(cid)) await generateMinutes(cid, provider); }
+      try { if (await minutesFor(cid)) await generateMinutes(cid, prioritized(provider, "background")); }
       catch (e) { console.warn("minutes regen-on-name skipped", cid, e); }
     }
   } catch (e) { console.warn("minutes regen-on-name pass skipped", e); }
@@ -80,7 +110,7 @@ async function regenerateMinutesForConversation(convId: number): Promise<void> {
     if (settings.auto_minutes === false) return;
     const provider = resolveProvider(settings);
     if (!isFullTextEngine(provider)) return;
-    if (await minutesFor(convId)) await generateMinutes(convId, provider);
+    if (await minutesFor(convId)) await generateMinutes(convId, prioritized(provider, "background"));
   } catch (e) { console.warn("minutes regen-on-remap skipped", convId, e); }
 }
 

@@ -1,5 +1,7 @@
 // Engine logos for the model picker and Settings → Intelligence. The SVG marks are taken from ViewCode
-// (MIT; see THIRD_PARTY_NOTICES.md) — Gemini's is a simplified sparkle drawn here. Logos are the
+// (MIT; see THIRD_PARTY_NOTICES.md) — Gemini's is a simplified sparkle drawn here, OpenCode's a plain
+// framed-block mark drawn here, Antigravity's a plain rising-arch mark drawn here (neither is the vendor's
+// artwork). Logos are the
 // vendors' trademarks, shown only to identify which of the user's own tools does the work.
 import type { ReactElement, SVGProps } from "react";
 import type { AgentId } from "../shared/agentProtocol";
@@ -24,6 +26,9 @@ const Droid: Logo = (p) => (
 const CommandCode: Logo = (p) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...p}><path d="M9 9V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V9" /></svg>
 );
+const OpenCode: Logo = (p) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" {...p}><path fillRule="evenodd" d="M4 2h16v20H4V2Zm4 4v12h8V6H8Z" /><path d="M8 12h8v6H8z" opacity=".45" /></svg>
+);
 const Gemini: Logo = (p) => (
   <svg viewBox="0 0 24 24" {...p}>
     <defs>
@@ -35,7 +40,11 @@ const Gemini: Logo = (p) => (
   </svg>
 );
 
-const LOGOS: Record<AgentId, Logo> = { claude: Claude, codex: OpenAI, cursor: Cursor, gemini: Gemini, grok: Grok, droid: Droid, commandcode: CommandCode };
+const Antigravity: Logo = (p) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" {...p}><path d="M4 21 12 4l8 17" /><path d="M8.5 15.5c2.2-1.6 4.8-1.6 7 0" opacity=".55" /></svg>
+);
+
+const LOGOS: Record<AgentId, Logo> = { claude: Claude, codex: OpenAI, cursor: Cursor, gemini: Gemini, grok: Grok, droid: Droid, commandcode: CommandCode, opencode: OpenCode, antigravity: Antigravity };
 
 export function EngineLogo({ id, size = 16, className }: { id: AgentId; size?: number; className?: string }) {
   const L = LOGOS[id];

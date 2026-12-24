@@ -58,7 +58,9 @@ export class AcpConnection {
         if (line) this.receive(line);
       }
     });
-    child.stderr.on("data", (d) => { this.stderr = (this.stderr + d).slice(-20000); });
+    // Decoded as a stream: a multi-byte character split across two reads stays whole.
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (d: string) => { this.stderr = (this.stderr + d).slice(-20000); });
     child.stdin.on("error", () => { /* agent gone; the exit handler reports it */ });
     const fail = (why: string) => {
       if (this.closed) return;
@@ -215,8 +217,11 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
-/** Send one prompt and return the agent's reply text. */
-export async function runAcpPrompt(o: AcpOptions & { prompt: string }, kill: (c: ChildProcessWithoutNullStreams) => void): Promise<{ text: string; stopReason: string }> {
+/** Send one prompt and return the agent's reply text. `onText` gets the reply so far after every chunk
+ *  (ACP spec: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"…","update":
+ *  {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"…"}}}}, incremental) — how
+ *  Cursor, Grok and Droid stream an answer. */
+export async function runAcpPrompt(o: AcpOptions & { prompt: string; onText?: (textSoFar: string) => void }, kill: (c: ChildProcessWithoutNullStreams) => void): Promise<{ text: string; stopReason: string }> {
   const child = await o.start();
   const conn = new AcpConnection(child);
   let text = "";
@@ -224,7 +229,11 @@ export async function runAcpPrompt(o: AcpOptions & { prompt: string }, kill: (c:
   conn.onNotification = (method, params) => {
     if (method === "session/update") {
       const u = params?.update;
-      if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += String(u.content.text ?? "");
+      if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") {
+        const piece = String(u.content.text ?? "");
+        text += piece;
+        if (piece && o.onText) { try { o.onText(text); } catch { /* a viewer's problem, not the run's */ } }
+      }
     } else if (/session\/prompt_complete$/.test(method)) {
       // Grok may finish a turn with an `_x.ai/session/prompt_complete` notification instead of answering.
       completeFromNotification?.(params ?? {});

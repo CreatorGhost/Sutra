@@ -118,6 +118,10 @@ describe("LAN pairing, end to end", () => {
     phone.link.close();
     await until(() => !host.status().devices[0].connected);
     const again = await connectPhone(await dial(offer.routes[0].url), { hostId: offer.hostId, hostKey: offer.hostKey, identity: phoneId, deviceId: phone.deviceId, linkKey: phone.linkKey });
+    // A `hello` proves nothing on its own: the link counts once its first sealed frame opens.
+    await tick(50);
+    expect(host.status().devices[0]?.connected).toBe(false);
+    expect(await again.link.request("ping", {})).toHaveProperty("t");
     await until(() => host.status().devices[0]?.connected === true);
     again.link.onEvent((e) => events.push(e));
     const closed = new Promise((r) => again.link.onClose(r));
@@ -126,6 +130,39 @@ describe("LAN pairing, end to end", () => {
     await until(() => events.includes("revoked")); // sent just before the hang-up
     expect(store.devices()).toEqual([]);
     await until(() => !host.status().lan.listening); // nothing left to listen for
+  });
+
+  it("transcribes a job once, however often the phone asks, and lets it collect the result", async () => {
+    const { host, forwarded } = await makeHost();
+    const offer = decodePairLink((await host.newOffer()).offer!.link);
+    const phone = await pairPhone(offer, "lan", await generateIdentity());
+    const put = (id: string) => phone.link.request("blob.put", { id, seq: 0, last: true, data: b64u(new Uint8Array([1, 2, 3])) });
+    await put("job-aaaa1");
+    const params = { blobId: "job-aaaa1", mime: "audio/ogg", filename: "w.ogg", jobId: "job-aaaa1" };
+    expect(await phone.link.request("stt.result", { jobId: "job-aaaa1" })).toEqual({ state: "unknown" });
+    const first: any = await phone.link.request("stt.transcribe", params);
+    // The same job again — with its audio sent again, or without it — is answered without re-running.
+    await put("job-aaaa1");
+    expect(await phone.link.request("stt.transcribe", params)).toEqual(first);
+    expect(await phone.link.request("stt.transcribe", { ...params, blobId: "gone" })).toEqual(first);
+    expect(forwarded.filter((m) => m.method === "stt.transcribe")).toHaveLength(1);
+    expect(await phone.link.request("stt.result", { jobId: "job-aaaa1" })).toEqual({ state: "done", result: first });
+    // An older phone (no job id) works as before.
+    await put("plain");
+    expect(((await phone.link.request("stt.transcribe", { blobId: "plain", mime: "", filename: "" })) as any).bytes).toBe(3);
+  });
+
+  it("gives an unproven link a short, separate slot", async () => {
+    const { host } = await makeHost();
+    const offer = decodePairLink((await host.newOffer()).offer!.link);
+    const phone = await pairPhone(offer, "lan", await generateIdentity());
+    // Someone who knows the device id but not its key: the handshake works, the link never counts.
+    const impostor = await connectPhone(await dial(offer.routes[0].url), { hostId: offer.hostId, hostKey: offer.hostKey, identity: await generateIdentity(), deviceId: phone.deviceId, linkKey: b64u(new Uint8Array(32)) });
+    const closed = new Promise((r) => impostor.link.onClose(r));
+    await impostor.link.request("ping", {}, 500).catch(() => {});
+    await closed; // its first frame doesn't open: hung up
+    expect(host.status().devices[0].via).toEqual(["lan"]);
+    expect(await phone.link.request("ping", {})).toHaveProperty("t"); // the real phone kept its link
   });
 
   it("refuses a wrong code and counts it against the offer", async () => {

@@ -28,6 +28,13 @@ describe("ACP one-shot runner", () => {
     expect(killed.at(-1)?.killed).toBe(true);
   });
 
+  it("streams: the reply so far after every message chunk (never the thoughts), ending at the full reply", async () => {
+    const seen: string[] = [];
+    const r = await runAcpPrompt({ ...opts("ok"), onText: (t) => seen.push(t) }, kill);
+    expect(seen).toEqual(['{"echo":', r.text]);
+    expect(seen.join("")).not.toContain("(thinking)");
+  });
+
   it("skips authenticate unless asked, and skips a mode the agent doesn't offer", async () => {
     const e = echo((await runAcpPrompt(opts("ok", { mode: "plan" }), kill)).text);
     expect(e.state.calls).toEqual(["initialize", "session/new", "session/prompt"]);

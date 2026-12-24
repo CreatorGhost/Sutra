@@ -13,7 +13,7 @@ runMigrations({
   columns: (t) => (raw.prepare(`PRAGMA table_info(${t})`).all() as any[]).map((r) => String(r.name)),
 });
 const store = adapt(raw as any);
-vi.mock("../db", () => ({ q: (s: string, p?: any[]) => store.q(s, p), run: (s: string, p?: any[]) => store.run(s, p), exec: (s: string) => store.exec(s), persist: async () => {} }));
+vi.mock("../db", () => ({ q: (s: string, p?: any[]) => store.q(s, p), run: (s: string, p?: any[]) => store.run(s, p), exec: (s: string) => store.exec(s), batch: (st: any[]) => store.batch(st), persist: async () => {} }));
 
 let repo: typeof import("../repo");
 let notes: typeof import("../notes");
@@ -156,6 +156,7 @@ describe("ask across meetings", () => {
     const outside: any = await (await import("../chat")).chat("on MCS what was said about 3MF files?", { id: "mock", chat, canEmbed: false } as any, [], null, { transcripts: false, inferProject: false });
     expect(outside.project).toBeNull();
     expect((chat.mock.calls[1] as any[])[2]).not.toContain("# What was said");
-    expect((chat.mock.calls[1] as any[])[3]).toBeNull();
+    // No project scope: only the job priority rides along.
+    expect((chat.mock.calls[1] as any[])[3] ?? {}).toEqual({ priority: "interactive" });
   });
 });

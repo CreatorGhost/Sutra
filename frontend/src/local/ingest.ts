@@ -42,12 +42,14 @@ export async function ingestWindow(sessionId: number, blob: Blob, windowIndex: n
   if (opts.channel != null) for (const s of tr.segments as any[]) { s.channel = opts.channel; s.is_me = opts.channel === 0; }
   const started: string | null = sess.started_at ?? null;
   // English mode (degrade-safe): when the user picked "english" we translate segment texts to English
-  // in ONE batched call (via the text engine — on-device mode has no translate endpoint). On ANY failure
-  // we keep the original text so ingest never blocks. Non-English modes (hinglish/devanagari/verbatim)
-  // skip this. Local Whisper models translate while transcribing and report `translated: true`; other
-  // local models (Qwen3-ASR, …) keep the spoken language and report `translated: false`.
+  // in ONE batched call. On ANY failure we keep the original text so ingest never blocks. Non-English modes
+  // (hinglish/devanagari/verbatim) skip this. Local Whisper models translate while transcribing and report
+  // `translated: true`; other local models (Qwen3-ASR, …) keep the spoken language (`translated: false`).
+  // Only the Sutra cloud translates here (one cheap HTTP call per window). An agent CLI or a paired Mac
+  // would start an engine run per window, mid-meeting, on the queue the notes wait on — so those lines
+  // stay as spoken and translation.ts translates the whole session in a few batches AFTER the notes.
   const localUntranslated = sttLocal && (tr as { translated?: boolean }).translated === false;
-  if (langCfg.translate && (sttCloud || localUntranslated) && tr.segments.length) {
+  if (langCfg.translate && provider.id === "cloud" && (sttCloud || localUntranslated) && tr.segments.length) {
     try {
       const en = await provider.translate(tr.segments.map((s: any) => s.text));
       if (Array.isArray(en) && en.length === tr.segments.length) {
@@ -62,22 +64,22 @@ export async function ingestWindow(sessionId: number, blob: Blob, windowIndex: n
   const multichannel = tr.segments.some((s: any) => typeof s.channel === "number" || typeof s.is_me === "boolean");
   const ownerPersonId = multichannel ? ((await repo.getMe())?.id ?? null) : null;
   const attributed = attributeSegments(tr.segments as any[], ownerPersonId);
-  const turns: any[] = [];
-  for (let i = 0; i < tr.segments.length; i++) {
-    const s = tr.segments[i];
+  const winBaseMs = (windowStartMs != null && Number.isFinite(windowStartMs))
+    ? windowStartMs
+    : (started ? Date.parse(started.includes("T") ? started : started.replace(" ", "T") + "Z") : NaN);
+  const rows = tr.segments.map((s, i) => {
     const a = attributed[i];
-    const lang = detectLang(s.text);
-    const winBaseMs = (windowStartMs != null && Number.isFinite(windowStartMs))
-      ? windowStartMs
-      : (started ? Date.parse(started.includes("T") ? started : started.replace(" ", "T") + "Z") : NaN);
-    let absStart: string | null = null;
-    if (!Number.isNaN(winBaseMs)) absStart = new Date(winBaseMs + s.start * 1000).toISOString();
-    const id = await repo.insertTurn({
-      session_id: sessionId, window_index: windowIndex, session_speaker_label: a.session_speaker_label,
-      person_id: a.person_id, text: s.text, lang, start_ts: s.start, end_ts: s.end, abs_start: absStart,
+    const absStart = Number.isNaN(winBaseMs) ? null : new Date(winBaseMs + s.start * 1000).toISOString();
+    return {
+      session_speaker_label: a.session_speaker_label, person_id: a.person_id, text: s.text, lang: detectLang(s.text),
+      start_ts: s.start, end_ts: s.end, abs_start: absStart,
       voiceprint: a.voiceprint, // per-turn voiceprint (cloud ECAPA or local embedding); null when short/owner/phone
-    });
-    turns.push({ id, window_index: windowIndex, session_speaker_label: a.session_speaker_label, person_id: a.person_id, person_name: null, text: s.text, lang, start_ts: s.start, end_ts: s.end, abs_start: absStart });
-  }
+    };
+  });
+  // Idempotent per (session, window, channel): a replayed window replaces its earlier lines, atomically.
+  // A replay that heard nothing leaves what an earlier ingest stored (silence never deletes lines).
+  const ids = rows.length ? await repo.replaceWindowTurns(sessionId, windowIndex, opts.channel ?? null, rows) : [];
+  const turns = rows.map((r, i) => ({ id: ids[i], window_index: windowIndex, session_speaker_label: r.session_speaker_label, person_id: r.person_id,
+    person_name: null, text: r.text, lang: r.lang, start_ts: r.start_ts, end_ts: r.end_ts, abs_start: r.abs_start }));
   return { session_id: sessionId, window_index: windowIndex, duration: tr.duration, turns };
 }

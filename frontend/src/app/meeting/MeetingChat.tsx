@@ -3,27 +3,91 @@
 // meeting", shown on the Notes tab, in exports, and given to the AI as part of the meeting's record),
 // next to notes the user writes themselves. Answers render as Markdown; a file path an answer names
 // opens in Finder when it's in one of the meeting's project folders.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Check, Copy, Loader2, MessageSquareText, NotebookPen, Pencil, Plus, Trash2, X } from "lucide-react";
 import { api } from "../../local/sutra";
 import type { ChatMessage } from "../../local/repo";
 import { desktop } from "../../desktop/bridge";
 import { Markdown } from "../Markdown";
+import { StreamingAnswer } from "../StreamingAnswer";
+import { EngineLine, engineUseSince } from "../engineUse";
+import { plainMessage } from "../messages";
+import type { EngineUse } from "../../providers/agentProvider";
+
+// Questions still being answered, by meeting. Module state, not component state: leaving the meeting
+// (or opening another one) mid-answer must not lose the "Thinking…" or the answer when it lands.
+const inflight = new Map<number, string>();
+const lastEngine = new Map<number, { answerId: number; use: EngineUse }>();
+const lastError = new Map<number, string>();
+const CHAT_EVENT = "sutra:meeting-chat";
+const changed = (cid: number) => { try { window.dispatchEvent(new CustomEvent(CHAT_EVENT, { detail: { cid } })); } catch { /* non-DOM */ } };
+
+// The answer so far of a question still being answered, by meeting — kept here too, so coming back to the
+// meeting mid-answer shows what's been written and keeps growing. "" = nothing yet (or the engine started
+// over); no entry = no answer being written. Only the pending answer subscribes, so the meeting page
+// isn't re-rendered for every word.
+const streamed = new Map<number, string>();
+const streamSubs = new Set<() => void>();
+const setStreamed = (cid: number, text: string | null) => {
+  if (text == null) streamed.delete(cid); else streamed.set(cid, text);
+  for (const f of streamSubs) { try { f(); } catch { /* a listener's problem */ } }
+};
+const subscribeStream = (f: () => void) => { streamSubs.add(f); return () => { streamSubs.delete(f); }; };
+
+/** The answer written so far for the meeting's pending question; null when none is being written. */
+export function useStreamedAnswer(cid: number): string | null {
+  const get = () => streamed.get(cid) ?? null;
+  return useSyncExternalStore(subscribeStream, get, get);
+}
 
 /** The meeting's chat, kept in step between the Chat tab, the Notes tab and the Ask bar. */
 export function useMeetingChat(cid: number) {
   const [messages, setMessages] = useState<ChatMessage[] | null>(null);
-  const [pending, setPending] = useState<string | null>(null);
-  const reload = useCallback(async () => { setMessages(await api.meetingChat(cid).catch(() => [])); }, [cid]);
-  useEffect(() => { setMessages(null); setPending(null); void reload(); }, [reload]);
+  const [pending, setPending] = useState<string | null>(() => inflight.get(cid) ?? null);
+  /** Which engine wrote the newest answer (this session), and a failure the chat couldn't save. */
+  const [engine, setEngine] = useState<{ answerId: number; use: EngineUse } | null>(() => lastEngine.get(cid) ?? null);
+  const [error, setError] = useState<string | null>(() => lastError.get(cid) ?? null);
+  const cidRef = useRef(cid);
+  cidRef.current = cid;
+  const reload = useCallback(async () => {
+    const list = await api.meetingChat(cid).catch((e) => { setError(`Couldn't load this meeting's chat — ${plainMessage(e)}`); return [] as ChatMessage[]; });
+    if (cidRef.current !== cid) return; // a late load for another meeting never lands here
+    setMessages(list);
+    // A question that just finished: its saved answer is in this list, so it stops being pending in the
+    // same render — the streamed text is swapped for the saved answer without a blank moment.
+    if (!inflight.has(cid)) setPending(null);
+  }, [cid]);
+  useEffect(() => {
+    setMessages(null); setPending(inflight.get(cid) ?? null); setEngine(lastEngine.get(cid) ?? null); setError(lastError.get(cid) ?? null);
+    void reload();
+    const on = (e: Event) => {
+      if ((e as CustomEvent).detail?.cid !== cid) return;
+      if (inflight.has(cid)) setPending(inflight.get(cid)!); // a finished one is cleared by reload, with its answer
+      setEngine(lastEngine.get(cid) ?? null); setError(lastError.get(cid) ?? null);
+      void reload();
+    };
+    window.addEventListener(CHAT_EVENT, on);
+    return () => window.removeEventListener(CHAT_EVENT, on);
+  }, [cid, reload]);
 
   const ask = async (question: string) => {
-    setPending(question);
-    try { await api.chatMeeting(cid, question); } finally { setPending(null); await reload(); }
+    const id = cid; // the meeting asked about, even if the screen moves on
+    if (inflight.has(id)) return;
+    inflight.set(id, question); lastError.delete(id); setStreamed(id, ""); changed(id);
+    const before = Date.now();
+    try {
+      const r = await api.chatMeeting(id, question, (text) => { if (inflight.get(id) === question) setStreamed(id, text); });
+      const use = r.answer.error ? null : engineUseSince(before);
+      if (use) lastEngine.set(id, { answerId: r.answer.id, use }); else lastEngine.delete(id);
+    } catch (e) { lastError.set(id, plainMessage(e)); }
+    finally { inflight.delete(id); streamed.delete(id); changed(id); } // the shown text stays until the saved answer replaces it
   };
-  const act = (fn: () => Promise<unknown>) => async () => { await fn(); await reload(); };
+  const act = (fn: () => Promise<unknown>) => async () => {
+    try { await fn(); } catch (e) { setError(plainMessage(e)); }
+    await reload();
+  };
   return {
-    messages: messages ?? [], loaded: messages !== null, pending, ask, reload,
+    cid, messages: messages ?? [], loaded: messages !== null, pending, ask, reload, engine, error,
     pin: (id: number, on: boolean) => act(() => api.setChatPinned(id, on))(),
     edit: (id: number, content: string) => act(() => api.updateChatMessage(id, content))(),
     remove: (id: number) => act(() => api.deleteChatMessage(id))(),
@@ -74,7 +138,8 @@ export function ChatThread({ chat, onPath, toast }: { chat: MeetingChatState; on
         <div key={m.id} className="chat-q"><div className="bubble">{m.content}</div></div>
       ) : (
         <div key={m.id} className={`chat-a${m.error ? " err" : ""}${m.pinned ? " pinned" : ""}`}>
-          {m.error ? <p>{m.content}</p> : <Markdown text={m.content} onPath={onPath} />}
+          {m.error ? <p>{plainMessage(m.content)}</p> : <Markdown text={m.content} onPath={onPath} />}
+          {!m.error && chat.engine?.answerId === m.id && <EngineLine use={chat.engine.use} />}
           {!m.error && (
             <div className="chat-actions">
               <button className={`chip-btn${m.pinned ? " on" : ""}`} onClick={() => void chat.pin(m.id, !m.pinned).then(() => toast(m.pinned ? "Removed from the notes" : "Added to the meeting's notes"))}
@@ -89,11 +154,28 @@ export function ChatThread({ chat, onPath, toast }: { chat: MeetingChatState; on
       ))}
       {chat.pending && (
         <>
-          <div className="chat-q"><div className="bubble">{chat.pending}</div></div>
-          <div className="chat-a"><p className="muted"><Loader2 size={14} className="spin" /> Thinking…</p></div>
+          {!(turns.length && turns[turns.length - 1].role === "user" && turns[turns.length - 1].content === chat.pending) && (
+            <div className="chat-q"><div className="bubble">{chat.pending}</div></div>
+          )}
+          <PendingAnswer cid={chat.cid} onPath={onPath} />
         </>
       )}
+      {chat.error && <div className="notice err" role="alert"><div className="grow">{chat.error}</div></div>}
       <div ref={endRef} />
+    </div>
+  );
+}
+
+/** The answer to the pending question: "Thinking…" until the engine starts writing, then the text so far
+ *  (engines that stream). The last text is held after the run ends, until the saved answer replaces it. */
+function PendingAnswer({ cid, onPath }: { cid: number; onPath?: (p: string) => void }) {
+  const live = useStreamedAnswer(cid);
+  const held = useRef("");
+  if (live != null) held.current = live;
+  const text = live ?? held.current;
+  return (
+    <div className="chat-a">
+      {text ? <StreamingAnswer text={text} onPath={onPath} /> : <p className="muted"><Loader2 size={14} className="spin" /> Thinking…</p>}
     </div>
   );
 }

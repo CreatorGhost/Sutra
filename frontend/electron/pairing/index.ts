@@ -1,10 +1,11 @@
 // Phone pairing in the running app: the store under userData (sealed with safeStorage), the
 // `sutra:pair:*` IPC behind desktop.pairing in the renderer, and the main window's renderer as the place
 // forwarded phone requests run (it announces itself with `sutra:pair:ready`).
-import { app, ipcMain, net, safeStorage, shell, type BrowserWindow, type WebContents } from "electron";
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { app, ipcMain, net, powerSaveBlocker, safeStorage, shell, type BrowserWindow, type WebContents } from "electron";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
+import { renameSyncRetry } from "../fsRetry";
 import { PairingHost, type PairingUpdate } from "./host";
 import { RendererExec, type ExecResult } from "./rendererExec";
 import { PairingStore, type SecretBox, type StoreFile } from "./store";
@@ -34,7 +35,7 @@ function jsonFile(path: string): StoreFile {
     write: (text) => {
       const tmp = `${path}.tmp`;
       writeFileSync(tmp, text, { mode: 0o600 });
-      renameSync(tmp, path);
+      renameSyncRetry(tmp, path); // Windows: retried while an indexer or antivirus holds the file
       try { chmodSync(path, 0o600); } catch { /* Windows: ACLs, not modes */ }
     },
   };
@@ -50,6 +51,14 @@ const keychain: SecretBox = {
 const hostDisplayName = () => hostname().replace(/\.(local|lan|home)$/i, "") || "Sutra";
 
 let ready: Promise<PairingHost> | null = null;
+
+/** While a phone's job runs, don't let the computer suspend under it (macOS and Windows alike); the
+ *  screen may still sleep. Released the moment the last job ends. */
+let blocker: number | null = null;
+function keepAwake(on: boolean): void {
+  if (on && blocker === null) blocker = powerSaveBlocker.start("prevent-app-suspension");
+  else if (!on && blocker !== null) { try { powerSaveBlocker.stop(blocker); } catch { /* already gone */ } blocker = null; }
+}
 
 /** Start pairing and register its IPC. Call once, after `app.whenReady()`. */
 export function initPairing(getWin: () => BrowserWindow | null): void {
@@ -78,6 +87,7 @@ export function initPairing(getWin: () => BrowserWindow | null): void {
     const host = new PairingHost({
       store, exec, hostName: hostDisplayName, appVersion: app.getVersion(), interfaces: networkInterfaces,
       notify: (u) => { if (u.relay.state === "online") setup?.relayConnected(); push(u); },
+      onBusy: keepAwake,
     });
     const deployed = jsonFile(join(userData, "relay-deploy.json"));
     setup = new RelaySetup({
@@ -138,6 +148,8 @@ export function initPairing(getWin: () => BrowserWindow | null): void {
     const wc = e.sender;
     renderer = wc;
     exec.setReady(true);
+    // Phones that asked while the window was (re)loading were told "not fully running": have them look again.
+    void host().then((h) => h.broadcast("host.changed")).catch(() => {});
     const gone = () => { if (renderer === wc) { renderer = null; exec.setReady(false); } };
     wc.once("did-start-loading", gone);
     wc.once("render-process-gone", gone);
@@ -151,4 +163,5 @@ export function initPairing(getWin: () => BrowserWindow | null): void {
 export async function stopPairing(): Promise<void> {
   if (!ready) return;
   try { await (await ready).stop(); } catch { /* never block quitting */ }
+  keepAwake(false);
 }

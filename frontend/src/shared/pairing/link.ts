@@ -30,7 +30,8 @@ export function browserSocket(ws: WebSocket): LinkSocket {
 
 /** Handshake failure with a code the UI can act on (e.g. unknown_device → offer to pair again). */
 export class HandshakeFailed extends Error {
-  constructor(readonly code: HandshakeError | "timeout" | "closed" | "protocol", message: string) { super(message); }
+  /** `closeCode`: how the socket closed, when it did (the relay says 4004 when the Mac is offline). */
+  constructor(readonly code: HandshakeError | "timeout" | "closed" | "protocol", message: string, readonly closeCode?: number) { super(message); }
 }
 
 const HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -49,6 +50,10 @@ export class SecureLink {
   private closeHandlers: ((reason: string) => void)[] = [];
   private closed = false;
   private pinger: ReturnType<typeof setInterval> | null = null;
+  private authed = false;
+  private authHandlers: (() => void)[] = [];
+  /** When a valid sealed frame last arrived (ms epoch; 0 = never). */
+  lastReceivedAt = 0;
 
   constructor(private readonly sock: LinkSocket, private readonly cipher: FrameCipher, readonly role: "phone" | "host") {}
 
@@ -59,6 +64,12 @@ export class SecureLink {
     this.recvChain = this.recvChain.then(async () => {
       let msg: Message;
       try { msg = JSON.parse(fromUtf8(await this.cipher.open(data))); } catch { this.close("bad frame"); return; }
+      this.lastReceivedAt = Date.now();
+      if (!this.authed) {
+        // The first frame that opens proves the other end holds the link key (a `hello` alone doesn't).
+        this.authed = true;
+        for (const h of this.authHandlers.splice(0)) { try { h(); } catch { /* listener bug */ } }
+      }
       await this.dispatch(msg);
     });
   }
@@ -114,14 +125,25 @@ export class SecureLink {
     return () => { this.eventHandlers = this.eventHandlers.filter((x) => x !== h); };
   }
   onClose(h: (reason: string) => void): void { if (this.closed) h("closed"); else this.closeHandlers.push(h); }
+  /** Runs once the first valid sealed frame arrives (before it is handled), or at once if one has. */
+  onAuthenticated(h: () => void): void { if (this.authed) h(); else if (!this.closed) this.authHandlers.push(h); }
   get isOpen(): boolean { return !this.closed; }
 
   /** Phone side: ping now and then so a dead route is noticed (and NATs keep the socket open). */
-  startKeepalive(intervalMs = PING_INTERVAL_MS): void {
+  startKeepalive(intervalMs = PING_INTERVAL_MS, timeoutMs = intervalMs): void {
     if (this.pinger) return;
     this.pinger = setInterval(() => {
-      this.request("ping", {}, intervalMs).catch(() => this.close("no answer"));
+      this.request("ping", {}, timeoutMs).catch(() => this.close("no answer"));
     }, intervalMs);
+  }
+
+  /** Is the other end still there? Anything heard in the last moment counts; otherwise one quick ping.
+   *  On no answer the link is closed (so whoever owns it redials) and this resolves false. */
+  async probe(timeoutMs = 3_000): Promise<boolean> {
+    if (this.closed) return false;
+    if (Date.now() - this.lastReceivedAt < 1_000) return true;
+    try { await this.request("ping", {}, timeoutMs); return true; }
+    catch { this.close("probe failed"); return false; }
   }
 
   close(reason = "closed"): void {
@@ -130,6 +152,7 @@ export class SecureLink {
     if (this.pinger) clearInterval(this.pinger);
     for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(new Error("Lost the connection to your Mac.")); }
     this.pending.clear();
+    this.authHandlers = [];
     try { this.sock.close(1000, reason.slice(0, 100)); } catch { /* ignore */ }
     for (const h of this.closeHandlers) { try { h(reason); } catch { /* ignore */ } }
     this.closeHandlers = [];
@@ -149,7 +172,7 @@ function firstMessage(sock: LinkSocket, timeoutMs: number): { first: Promise<str
     if (!got) { got = true; clearTimeout(timer); resolveFirst(d); return; }
     if (rest) rest(d); else early.push(d);
   });
-  sock.onClose(() => { if (!got) { clearTimeout(timer); rejectFirst(new HandshakeFailed("closed", "Couldn't reach your Mac on this route.")); } });
+  sock.onClose((code) => { if (!got) { clearTimeout(timer); rejectFirst(new HandshakeFailed("closed", "Couldn't reach your Mac on this route.", code)); } });
   return { first, setRest: (fn) => { rest = fn; for (const d of early.splice(0)) fn(d); } };
 }
 

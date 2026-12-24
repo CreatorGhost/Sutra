@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.util.Log;
 import androidx.core.app.NotificationCompat;
 
 /** Foreground service (type microphone) that keeps Sutra capturing while the screen is off. */
@@ -18,19 +19,49 @@ public class MicForegroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         createChannel();
+        // Audio is kept only until it's transcribed: encrypted on this phone while it waits for a
+        // paired computer, in memory only otherwise. ("Never stored" wasn't true while paired.)
         Notification n = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Sutra is listening")
-            .setContentText("Recording this conversation · audio is never stored")
+            .setContentText("Recording this conversation · audio is kept only until it's transcribed")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build();
-        if (Build.VERSION.SDK_INT >= 30) {
-            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-        } else {
-            startForeground(NOTIF_ID, n);
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            } else {
+                startForeground(NOTIF_ID, n);
+            }
+        } catch (RuntimeException e) {
+            // API 31+ refuses a microphone foreground service started from the background
+            // (ForegroundServiceStartNotAllowedException / SecurityException). Don't crash the app or
+            // leave a half-started service behind; capture carries on while Sutra is on screen.
+            Log.w("SutraMic", "couldn't start the foreground service", e);
+            stopSelf();
+            return START_NOT_STICKY;
         }
-        return START_STICKY;
+        // NOT sticky: if the system kills the app, recording is over — a restart with a null intent
+        // would only show a ghost "Sutra is listening" notification with nothing recording.
+        return START_NOT_STICKY;
+    }
+
+    /** Swiped away from recents: the WebView doing the recording is gone, so is the reason to run. */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        stopForegroundCompat();
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
+    }
+
+    private void stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+            else stopForeground(true);
+        } catch (RuntimeException e) {
+            // not in the foreground
+        }
     }
 
     private void createChannel() {

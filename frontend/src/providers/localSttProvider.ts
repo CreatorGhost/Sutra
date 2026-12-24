@@ -12,6 +12,10 @@ import { desktop } from "../desktop/bridge";
 
 const unsupported = () => { throw new Error("Local speech-to-text only transcribes."); };
 
+/** Window event (detail: { message }) when the local engine had to skip something — e.g. speaker
+ *  separation is broken, so transcripts come back without speakers. The main process says it once. */
+export const STT_NOTICE_EVENT = "sutra:stt-notice";
+
 export class LocalSpeechProvider implements Provider {
   readonly id = "local";
   readonly sttId = "local";
@@ -24,6 +28,7 @@ export class LocalSpeechProvider implements Provider {
     // ingest asks for no voiceprints on the owner's own mic channel: it is always "Me", so skip the
     // diarizer and embeddings there too.
     const r = await desktop.stt.transcribe(await toWav(audio), { model: this.model, language: opts?.language ?? null, speakers: opts?.voiceprints !== false });
+    if (r.notice) { try { window.dispatchEvent(new CustomEvent(STT_NOTICE_EVENT, { detail: { message: r.notice } })); } catch { /* non-DOM */ } }
     return {
       text: r.text, duration: r.duration, translated: r.translated,
       segments: r.segments.map((s) => ({ speaker: s.speaker, start: s.start, end: s.end, text: s.text, embedding: s.embedding })),
@@ -59,7 +64,7 @@ export class ComposedProvider implements Provider {
 
 /** The local engine reads WAV only. Mic-only recordings are Opus (webm/ogg) from MediaRecorder: decode
  *  them here (each window is a complete file) to 16 kHz mono WAV instead of rejecting them — a rejected
- *  window is lost audio, since Sutra never keeps it. */
+ *  window would sit in the pending-audio spool until it's deleted unheard. */
 export async function toWav(audio: Blob): Promise<ArrayBuffer> {
   if (!audio.type || /wav/i.test(audio.type)) return audio.arrayBuffer();
   const ctx = new AudioContext({ sampleRate: 16000 });

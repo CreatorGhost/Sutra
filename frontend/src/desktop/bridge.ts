@@ -9,6 +9,7 @@ export interface RecordingStatus { session: number; createdAt: number; frames: n
 import type { RelaySetupState } from "../shared/pairing/relaySetup";
 import type { LocalTranscription, SpeechProgress, SpeechStatus, SpeechTranscribeOpts } from "../shared/speechModels";
 import type { ExecMessage, ExecResult, PairingStatus, PairingUpdate } from "../shared/pairing/hostApi";
+import type { SpoolEntryInput, SpoolEntryMeta, SpoolListing, SpoolPartials } from "../shared/pendingAudio";
 
 export type { AgentStatus, PairingStatus, PairingUpdate };
 export type SttStatus = SpeechStatus;
@@ -30,7 +31,16 @@ export interface RecorderSnapshot {
   error?: string | null;
   /** Waiting for "which project was this meeting for?" — the app window comes forward to ask. */
   askProject?: boolean;
+  /** Live assist: a question someone just asked the user, while Sutra's window isn't in front (the pill
+   *  shows it, then collapses after ~20 s). Additive; main relays it untouched. */
+  ask?: PillAsk | null;
+  /** The project Record would use now ("Record · Acme"): null id = no project; absent = Auto. */
+  suggestion?: { id: number | null; name: string } | null;
+  /** The current recording's project name, when one was picked. */
+  project?: string | null;
 }
+/** The "Asked to you" card the pill shows. */
+export interface PillAsk { key: string; question: string; answer: string; speaker?: string | null; at: number }
 export interface PillState {
   mode: PillMode;
   app?: string | null;
@@ -64,7 +74,7 @@ export interface DesktopBridge {
   platform: string;
   detection: { get(): Promise<DetectionState>; onChange(cb: (s: DetectionState) => void): Unsub };
   recorder: { publish(s: RecorderSnapshot): void };
-  pill: { onState(cb: (s: PillState) => void): Unsub; action(type: "record" | "stop" | "dismiss" | "open" | "hide"): void; resize(width: number): void; hover(on: boolean): void };
+  pill: { onState(cb: (s: PillState) => void): Unsub; action(type: "record" | "stop" | "dismiss" | "open" | "hide" | "pick"): void; resize(width: number): void; hover(on: boolean): void; copy?(text: string): void };
   prefs: { get(): Promise<DesktopPrefs>; set(patch: Partial<DesktopPrefs>): Promise<DesktopPrefs> };
   permissions: { get(): Promise<{ microphone: string; screen: string }>; request(kind: "microphone" | "screen"): Promise<boolean> };
   onNavigate(cb: (path: string) => void): Unsub;
@@ -78,13 +88,23 @@ export interface DesktopBridge {
   theme?(choice: "light" | "dark"): void;
   /** Action items → Reminders, events → Calendar (macOS). Resolves to how many were added. */
   apple?: { add(kind: "reminders" | "calendar", items: { title: string; notes?: string; at?: string | null }[]): Promise<number> };
-  ai: { detect(refresh?: boolean): Promise<AgentStatus[]>; run(id: AgentId, req: AgentRequest): Promise<{ text: string; json?: unknown }> };
+  ai: {
+    detect(refresh?: boolean): Promise<AgentStatus[]>;
+    /** `onDelta`: the engine's raw reply so far while it writes it ("" when it starts over), for engines
+     *  that can stream; the others only answer at the end. */
+    run(id: AgentId, req: AgentRequest, onDelta?: (raw: string) => void): Promise<{ text: string; json?: unknown }>;
+    /** Stop skipping engines that failed a moment ago (the engine/model setting changed). */
+    forget?(): Promise<void>;
+  };
   stt: {
     status(): Promise<SttStatus>;
     download(id: string): Promise<void>;
     cancel(): Promise<void>;
     remove(id: string): Promise<void>;
-    transcribe(wav: ArrayBuffer, opts: SpeechTranscribeOpts): Promise<LocalTranscription>;
+    /** `notice`: said once when speaker separation had to be skipped (the text is still there). */
+    transcribe(wav: ArrayBuffer, opts: SpeechTranscribeOpts): Promise<LocalTranscription & { notice?: string }>;
+    /** Pre-load the recognizer (Record was pressed). Resolves false when there's nothing to warm. */
+    warm?(opts: { model: string; language?: string | null }): Promise<boolean>;
     onProgress(cb: (p: SttProgress) => void): Unsub;
   };
   /** Connect Sutra's MCP server to the user's AI tools (electron/mcpConnect.ts). */
@@ -107,6 +127,19 @@ export interface DesktopBridge {
     readKept(cid: number, name: string): Promise<Uint8Array>;
     deleteKept(cid: number, name?: string): Promise<void>;
     deleteSession(sid: number): Promise<void>;
+  };
+  /** Audio waiting to be transcribed, encrypted on this computer until it is (src/capture/pendingAudio.ts). */
+  spool?: {
+    begin(sid: number, kind: "meeting" | "mic"): Promise<void>;
+    partial(sid: number, windowIndex: number, part: number, startMs: number, sampleRate: number, pcm: Uint8Array): Promise<void>;
+    commit(sid: number, windowIndex: number, entries: SpoolEntryInput[]): Promise<string[]>;
+    update(id: string, patch: { attempts?: number; lastError?: string | null; failed?: boolean }): Promise<void>;
+    remove(ids: string[]): Promise<void>;
+    markStopped(sid: number): Promise<void>;
+    dropSession(sid: number): Promise<void>;
+    list(sid?: number): Promise<SpoolListing>;
+    read(id: string): Promise<{ meta: SpoolEntryMeta; bytes: Uint8Array } | null>;
+    readPartials(sid: number, windowIndex: number): Promise<SpoolPartials | null>;
   };
   /** Code folders linked to projects. Only folders picked in the system dialog are ever opened. */
   folders?: {

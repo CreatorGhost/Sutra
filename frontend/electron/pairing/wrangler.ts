@@ -6,9 +6,10 @@
 // into a temporary folder with a generated wrangler config for each setup.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { renameRetry, rmRetry } from "../fsRetry";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { WRANGLER_PACKAGE, nodeDist, nodeMajor, stripAnsi, supportsSystemCa } from "../../src/shared/pairing/relaySetup";
 import { findBinary, killTree, runProcess, spawnTool, userPath } from "../proc";
 
@@ -58,6 +59,14 @@ async function systemNode(): Promise<Launch | null> {
   return { command: npx, prefix: ["--yes", WRANGLER_PACKAGE], env: supportsSystemCa(version) ? { NODE_OPTIONS: "--use-system-ca" } : {} };
 }
 
+/** Windows' own bsdtar (Windows 10 1803+), by full path: a bare `tar` could find Git's or MSYS's GNU
+ *  tar first on PATH, which can't read .zip and takes `C:` in a path for a remote host. */
+function systemTar(): string {
+  if (process.platform !== "win32") return "tar";
+  const own = join(process.env["SystemRoot"] ?? process.env["windir"] ?? "C:\\Windows", "System32", "tar.exe");
+  return existsSync(own) ? own : "tar";
+}
+
 /** The pinned Node under `cacheDir`, downloading and checking it the first time. */
 async function downloadedNode(cacheDir: string, onDownload: () => void, fetchBytes: (url: string) => Promise<Uint8Array>): Promise<Launch> {
   const dist = nodeDist(process.platform, process.arch);
@@ -80,12 +89,17 @@ async function downloadedNode(cacheDir: string, onDownload: () => void, fetchByt
       const archive = join(partial, dist.zip ? "node.zip" : "node.tar.gz");
       await writeFile(archive, bytes);
       // bsdtar on macOS and Windows 10+ reads both .tar.gz and .zip; GNU tar on Linux reads .tar.gz.
-      const x = await runProcess("tar", [dist.zip ? "-xf" : "-xzf", archive, "-C", partial], { timeoutMs: 5 * 60_000 });
+      // Windows: tar.exe reads its arguments in the ANSI code page, so a user folder with other characters
+      // ("Ädität", Devanagari) can't be named in them — run it inside the folder with relative names instead.
+      const x = process.platform === "win32"
+        ? await runProcess(systemTar(), [dist.zip ? "-xf" : "-xzf", basename(archive), "-C", "."], { cwd: partial, timeoutMs: 5 * 60_000 })
+        : await runProcess(systemTar(), [dist.zip ? "-xf" : "-xzf", archive, "-C", partial], { timeoutMs: 5 * 60_000 });
       if (x.code !== 0) throw new SetupError("Couldn't unpack Cloudflare's tools on this computer. Try again.", x.stderr);
-      await rm(dir, { recursive: true, force: true });
-      await rename(join(partial, dist.folder), dir);
+      await rmRetry(dir);
+      // Retried: Windows Defender scans a freshly unpacked node.exe and holds it for a moment.
+      await renameRetry(join(partial, dist.folder), dir);
     } finally {
-      await rm(partial, { recursive: true, force: true });
+      await rmRetry(partial).catch(() => {});
     }
   }
   const binDir = win ? dir : join(dir, "bin");
@@ -122,7 +136,10 @@ export async function prepareWrangler(o: {
     const env: Record<string, string> = { ...launch.env, NO_COLOR: "1", FORCE_COLOR: "0", WRANGLER_SEND_METRICS: "false", ...(r.accountId ? { CLOUDFLARE_ACCOUNT_ID: r.accountId } : {}) };
     void spawnTool(launch.command, [...launch.prefix, ...args], { cwd: stage, env }).then((child) => {
       let output = "";
-      const onData = (b: Buffer) => { const t = stripAnsi(b.toString("utf8")); output = (output + t).slice(-MAX_OUTPUT); r.onOutput?.(t); };
+      const onData = (d: string) => { const t = stripAnsi(d); output = (output + t).slice(-MAX_OUTPUT); r.onOutput?.(t); };
+      // Decoded as streams: a multi-byte character split across two reads stays whole.
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
       child.stdout.on("data", onData);
       child.stderr.on("data", onData);
       child.stdin.on("error", () => {});
@@ -140,5 +157,5 @@ export async function prepareWrangler(o: {
     }, reject);
   });
 
-  return { run, configPath, dispose: () => rm(stage, { recursive: true, force: true }) };
+  return { run, configPath, dispose: () => rmRetry(stage) };
 }

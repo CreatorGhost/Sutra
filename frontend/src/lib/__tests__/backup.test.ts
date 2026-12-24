@@ -20,6 +20,7 @@ vi.mock("../../local/db", () => ({
   q: (s: string, p?: any[]) => store.q(s, p),
   run: (s: string, p?: any[]) => store.run(s, p),
   exec: (s: string) => store.exec(s),
+  batch: (st: any[]) => store.batch(st),
   persist: async () => {},
 }));
 
