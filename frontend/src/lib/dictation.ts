@@ -8,9 +8,11 @@ export interface DictationStatus {
   running: boolean;
   mic: boolean;
   hasKey: boolean;
-  /** Android 13+: the switch may be greyed out until "Allow restricted settings" is chosen. */
-  mayBeRestricted: boolean;
+  /** Android 13+, installed from a file: Accessibility is blocked until "Allow restricted settings" is chosen. */
+  restricted: boolean;
   enabled: boolean;
+  /** Turn the bubble off by itself when a bank or payment app opens. */
+  offInPayApps: boolean;
   snoozed: boolean;
   language: string;
   size: number;
@@ -19,7 +21,7 @@ export interface DictationStatus {
   snippets: Snippet[];
   keepHistory: boolean;
 }
-export type DictationPatch = Partial<Pick<DictationStatus, "enabled" | "snoozed" | "language" | "size" | "words" | "snippets" | "keepHistory">>;
+export type DictationPatch = Partial<Pick<DictationStatus, "enabled" | "offInPayApps" | "snoozed" | "language" | "size" | "words" | "snippets" | "keepHistory">>;
 
 interface DictationPlugin {
   status(): Promise<DictationStatus>;
@@ -28,6 +30,8 @@ interface DictationPlugin {
   requestMic(): Promise<unknown>;
   openAccessibility(): Promise<void>;
   openAppInfo(): Promise<void>;
+  /** Turn the bubble's accessibility service off (payments); turning it on again is up to the user. */
+  turnOff(): Promise<DictationStatus>;
   history(): Promise<{ items: { at: number; text: string }[] }>;
   clearHistory(): Promise<void>;
   addListener(event: "open", cb: (e: { section: string }) => void): Promise<PluginListenerHandle>;

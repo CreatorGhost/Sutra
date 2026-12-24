@@ -32,6 +32,7 @@ final class DictationStore {
 
     boolean enabled() { return prefs.getBoolean("enabled", true); }
     boolean snoozed() { return prefs.getLong("snoozeUntil", 0) > System.currentTimeMillis(); }
+    boolean offInPayApps() { return prefs.getBoolean("offInPayApps", true); }
     void snooze(boolean on) { prefs.edit().putLong("snoozeUntil", on ? System.currentTimeMillis() + SNOOZE_MS : 0).apply(); }
     String language() { return prefs.getString("language", Deepgram.HINGLISH); }
     float size() { return prefs.getFloat("size", 1f); }

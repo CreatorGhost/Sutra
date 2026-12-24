@@ -1,12 +1,15 @@
 package app.sutra.memory;
 
 import android.Manifest;
+import android.app.AppOpsManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Process;
 import android.provider.Settings;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -48,8 +51,8 @@ public class DictationPlugin extends Plugin {
             .put("running", DictationService.instance != null)
             .put("mic", getPermissionState("mic") == PermissionState.GRANTED)
             .put("hasKey", store.apiKey() != null)
-            // Android 13+ greys out the switch for apps not installed from a store.
-            .put("mayBeRestricted", Build.VERSION.SDK_INT >= 33)
+            .put("restricted", restricted())
+            .put("offInPayApps", store.offInPayApps())
             .put("enabled", store.enabled())
             .put("snoozed", store.snoozed())
             .put("language", store.language())
@@ -59,10 +62,32 @@ public class DictationPlugin extends Plugin {
             .put("keepHistory", store.keepHistory()));
     }
 
+    /** Android 13+ blocks Accessibility for an app installed from a file (not a store) until the user picks
+     *  "Allow restricted settings" in its app info. No app can lift this itself. */
+    private boolean restricted() {
+        if (Build.VERSION.SDK_INT < 33) return false;
+        try {
+            AppOpsManager ops = (AppOpsManager) getContext().getSystemService(Context.APP_OPS_SERVICE);
+            int mode = ops.unsafeCheckOpNoThrow("android:access_restricted_settings", Process.myUid(), getContext().getPackageName());
+            return mode != AppOpsManager.MODE_ALLOWED && mode != AppOpsManager.MODE_DEFAULT;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Turns the accessibility service off, for apps (banks, UPI) that refuse to work while one is on. */
+    @PluginMethod
+    public void turnOff(PluginCall call) {
+        if (DictationService.instance != null) DictationService.instance.disableSelf();
+        DictationService.instance = null;
+        status(call);
+    }
+
     @PluginMethod
     public void set(PluginCall call) {
         SharedPreferences.Editor e = store.prefs.edit();
         if (call.hasOption("enabled")) e.putBoolean("enabled", call.getBoolean("enabled", true));
+        if (call.hasOption("offInPayApps")) e.putBoolean("offInPayApps", call.getBoolean("offInPayApps", true));
         if (call.hasOption("language")) e.putString("language", call.getString("language", Deepgram.HINGLISH));
         if (call.hasOption("size")) e.putFloat("size", Math.max(0.7f, Math.min(1.4f, call.getFloat("size", 1f))));
         if (call.hasOption("words")) e.putString("words", call.getString("words", ""));

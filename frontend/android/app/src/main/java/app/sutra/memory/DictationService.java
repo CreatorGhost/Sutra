@@ -1,6 +1,11 @@
 package app.sutra.memory;
 
 import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.provider.Settings;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.InputMethod;
 import android.annotation.SuppressLint;
@@ -15,20 +20,14 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Canvas;
-import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
-import android.media.AudioFormat;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
-import android.os.SystemClock;
 import android.text.InputType;
 import android.util.Log;
 import android.view.Gravity;
@@ -47,8 +46,6 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.annotation.RequiresApi;
 import androidx.core.content.ContextCompat;
-import java.io.ByteArrayOutputStream;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -65,10 +62,10 @@ public class DictationService extends AccessibilityService implements SharedPref
     static DictationService instance;
     /** Set when Sutra sends the user to Accessibility settings, to bring them back once it's on. */
     static boolean returnToApp;
+    static final int NOTIF_OFF = 4712;
     static final String EXTRA_OPEN = "sutra.open";
 
     private static final String TAG = "SutraDictation";
-    private static final int MAX_MS = 5 * 60_000;
     private static final int WARN_MS = 4 * 60_000;
     private static final int HOLD_MS = 300;
     private static final int DARK = 0xF2202024, PAPER = 0xFFFFFFFF, INK = 0xFF111113, MINT = 0xFFB4E5CC, CORAL = 0xFFF0623F;
@@ -88,11 +85,10 @@ public class DictationService extends AccessibilityService implements SharedPref
 
     private State state = State.IDLE;
     private boolean holding;
+    /** The dictation in progress; after a failure, kept for Retry. */
     private Take take;
     private long startedAt;
     private boolean warned;
-    /** Audio not transcribed yet, kept in memory for Retry. */
-    private volatile byte[] audio;
     /** Goes up on every start and cancel, so a late answer to an abandoned dictation is dropped. */
     private int job;
     private String targetPackage;
@@ -107,6 +103,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         store.prefs.registerOnSharedPreferenceChangeListener(this);
         ContextCompat.registerReceiver(this, screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED);
         instance = this;
+        getSystemService(NotificationManager.class).cancel(NOTIF_OFF);
         if (returnToApp) {
             returnToApp = false;
             openSutra(null);
@@ -156,7 +153,27 @@ public class DictationService extends AccessibilityService implements SharedPref
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
         if (Build.VERSION.SDK_INT < 33 && e.getEventType() == AccessibilityEvent.TYPE_VIEW_FOCUSED) lastFocused = e.getSource();
+        if (e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && e.getPackageName() != null
+            && PayApps.is(e.getPackageName().toString()) && store.offInPayApps()) {
+            stepAside();
+            return;
+        }
         checkSoon();
+    }
+
+    /** Bank and UPI apps refuse to work while an app from outside the Play Store has accessibility access, so
+     *  get out of their way entirely. Android only lets the user turn it on again: leave them the way back. */
+    private void stepAside() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel("sutra_dictation", "Voice typing", NotificationManager.IMPORTANCE_DEFAULT));
+        nm.notify(NOTIF_OFF, new Notification.Builder(this, "sutra_dictation")
+            .setSmallIcon(R.drawable.ic_dictation_mic)
+            .setContentTitle("Bubble turned off so you can pay")
+            .setContentText("If the app already complained, open it again. Tap here after to turn the bubble on.")
+            .setStyle(new Notification.BigTextStyle().bigText("If the app already complained, open it again. Tap here after to turn the bubble on."))
+            .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), PendingIntent.FLAG_IMMUTABLE))
+            .setAutoCancel(true).build());
+        disableSelf();
     }
 
     /** Android 13+: told when a field starts or stops taking text, like a keyboard is. */
@@ -195,27 +212,27 @@ public class DictationService extends AccessibilityService implements SharedPref
 
     /** The app whose text field is taking input now, or null when there is none we may type in. */
     private String openField() {
+        String app = fieldApp();
+        return app == null || PayApps.is(app) ? null : app;
+    }
+
+    private String fieldApp() {
         if (Build.VERSION.SDK_INT >= 33) {
             InputMethod im = getInputMethod();
             EditorInfo f = im == null || !im.getCurrentInputStarted() ? null : im.getCurrentInputEditorInfo();
-            if (f == null || f.inputType == InputType.TYPE_NULL || !typable(f.inputType)) return null;
-            int action = f.imeOptions & EditorInfo.IME_MASK_ACTION;
-            noteKind(f.inputType, action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_GO);
+            if (f == null || f.inputType == InputType.TYPE_NULL || !Field.typable(f.inputType)) return null;
+            searchField = Field.search(f.inputType, f.imeOptions);
+            emailField = Field.email(f.inputType);
             return f.packageName;
         }
         AccessibilityNodeInfo n = focusedNode();
-        if (n == null || !n.isEditable() || n.isPassword() || !typable(n.getInputType()) || n.getPackageName() == null) return null;
-        noteKind(n.getInputType(), false);
+        if (n == null || !n.isEditable() || n.isPassword() || !Field.typable(n.getInputType()) || n.getPackageName() == null) return null;
+        searchField = Field.search(n.getInputType(), 0);
+        emailField = Field.email(n.getInputType());
         return n.getPackageName().toString();
     }
 
     private boolean searchField, emailField;
-
-    private void noteKind(int inputType, boolean search) {
-        int v = (inputType & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT ? inputType & InputType.TYPE_MASK_VARIATION : 0;
-        searchField = search || v == InputType.TYPE_TEXT_VARIATION_URI;
-        emailField = v == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || v == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS;
-    }
 
     private AccessibilityNodeInfo lastFocused;
 
@@ -224,14 +241,6 @@ public class DictationService extends AccessibilityService implements SharedPref
         if (n != null && n.isEditable()) return n;
         // Browsers don't answer findFocus() for fields on a page; their focus event names the field.
         return lastFocused != null && lastFocused.refresh() && lastFocused.isFocused() ? lastFocused : n;
-    }
-
-    /** Never passwords, and not number, phone or date fields. */
-    private static boolean typable(int inputType) {
-        int kind = inputType & InputType.TYPE_MASK_CLASS, variation = inputType & InputType.TYPE_MASK_VARIATION;
-        if (kind == InputType.TYPE_CLASS_NUMBER || kind == InputType.TYPE_CLASS_PHONE || kind == InputType.TYPE_CLASS_DATETIME) return false;
-        return kind != InputType.TYPE_CLASS_TEXT || (variation != InputType.TYPE_TEXT_VARIATION_PASSWORD
-            && variation != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD && variation != InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD);
     }
 
     // ---- dictating ----
@@ -244,15 +253,13 @@ public class DictationService extends AccessibilityService implements SharedPref
         }
         targetPackage = openField();
         try {
-            take = new Take(new Deepgram.Live(store.apiKey(), store.language(), store.words()));
+            take = new Take(store);
         } catch (RuntimeException e) { // another app or a call has the mic, or it was just revoked
             Log.w(TAG, "couldn't start recording", e);
             notice("The microphone isn't available");
             return;
         }
-        take.start();
         job++;
-        audio = null;
         holding = hold;
         warned = false;
         startedAt = System.currentTimeMillis();
@@ -266,7 +273,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         @Override public void run() {
             if (state != State.RECORDING || take == null) return;
             long ms = System.currentTimeMillis() - startedAt;
-            if (ms >= MAX_MS) { finish(); return; }
+            if (ms >= Take.MAX_MS) { finish(); return; }
             if (ms >= WARN_MS && !warned) { warned = true; buzz(); }
             ui.postDelayed(this, 500);
         }
@@ -274,103 +281,33 @@ public class DictationService extends AccessibilityService implements SharedPref
 
     private void finish() {
         if (state != State.RECORDING) return;
-        final Take t = take;
-        take = null;
         holding = false;
-        transcribe(() -> {
-            t.end();
-            audio = t.pcm.toByteArray();
-            if (audio.length < Deepgram.RATE / 2) { t.live.cancel(); return ""; } // under a quarter second: a slip
-            return t.live.finish(6000);
-        });
+        transcribe();
     }
 
-    /** `live` answers with the text, or null when the whole recording has to be uploaded instead. */
-    private void transcribe(Callable<String> live) {
+    private void transcribe() {
         final int mine = ++job;
-        final String key = store.apiKey(), language = store.language();
+        final Take t = take;
         go(State.WORKING);
         net.execute(() -> {
             String text = null, error = null;
-            long from = SystemClock.uptimeMillis();
-            boolean streamed = false;
-            try {
-                text = live.call();
-                streamed = text != null;
-                if (text == null) text = Deepgram.transcribe(key == null ? "" : key, audio, language, store.words());
-            } catch (Deepgram.Failure e) {
-                error = e.getMessage();
-            } catch (Exception e) {
-                Log.w(TAG, "transcribe", e);
-                error = "Something went wrong";
-            }
-            Log.i(TAG, (streamed ? "streamed" : "uploaded") + ", ready in " + (SystemClock.uptimeMillis() - from) + " ms" + (error == null ? "" : ": " + error));
-            final String t = text, err = error;
+            try { text = t.text(); }
+            catch (Deepgram.Failure e) { error = e.getMessage(); }
+            catch (Exception e) { Log.w(TAG, "transcribe", e); error = "Something went wrong"; }
+            final String said = text, err = error;
             final CharSequence before = err == null && Build.VERSION.SDK_INT >= 33 ? beforeCursor() : null;
             ui.post(() -> {
                 if (mine != job || instance == null) return;
                 if (err != null) { label.setText(err); go(State.ERROR); return; }
-                audio = null;
-                deliver(DictationText.clean(Deepgram.HINGLISH.equals(language) ? Hinglish.roman(t) : t, store.snippets()), before);
+                take = null;
+                deliver(said, before);
             });
         });
-    }
-
-    /** One recording: mic → Deepgram as it's spoken, and kept in memory in case that connection fails.
-     *  Audio is never written to storage. */
-    private static final class Take extends Thread {
-        final Deepgram.Live live;
-        final ByteArrayOutputStream pcm = new ByteArrayOutputStream();
-        private final AudioRecord mic;
-        /** Keeps listening for about 200 ms after ✓ or letting go: people tap on their last syllable. */
-        private static final int TAIL = 6;
-        private volatile boolean stop, cancelled;
-        /** The latest VoiceBands levels, for the waveform. */
-        volatile float[] levels = new float[VoiceBands.BANDS];
-
-        @SuppressLint("MissingPermission") // checked in start()
-        Take(Deepgram.Live live) {
-            super("dictation");
-            this.live = live;
-            int min = AudioRecord.getMinBufferSize(Deepgram.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            AudioRecord m = null;
-            try {
-                m = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, Deepgram.RATE, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, Math.max(min, Deepgram.RATE)); // half a second, so a busy phone drops nothing
-                m.startRecording();
-                if (m.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException("not recording");
-            } catch (RuntimeException e) {
-                if (m != null) m.release();
-                live.cancel();
-                throw e;
-            }
-            mic = m;
-        }
-
-        @Override public void run() {
-            byte[] buf = new byte[1024]; // 32 ms: quick enough for the waveform, and fine for Deepgram
-            VoiceBands voice = new VoiceBands(Deepgram.RATE);
-            float loudest = 0;
-            for (int n, tail = TAIL; !cancelled && !(stop && tail-- <= 0) && (n = mic.read(buf, 0, buf.length)) > 0; ) {
-                pcm.write(buf, 0, n);
-                live.send(buf, n);
-                levels = voice.levels(buf, n);
-                for (float l : levels) loudest = Math.max(loudest, l);
-            }
-            mic.release();
-            // For "it didn't hear me": says whether the mic gave us sound. Never the words.
-            Log.i(TAG, "recorded " + pcm.size() / (Deepgram.RATE / 500) + " ms, loudest " + Math.round(loudest * 100) + "%");
-        }
-
-        /** Stops the mic and waits for the last of the audio. Not on the main thread. */
-        void end() throws InterruptedException { stop = true; join(); }
-        void cancel() { cancelled = true; stop = true; live.cancel(); }
     }
 
     private void cancel() {
         job++;
         if (take != null) { take.cancel(); take = null; }
-        audio = null;
         holding = false;
         go(State.IDLE);
     }
@@ -453,7 +390,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         show(cancel, free || state == State.WORKING || state == State.ERROR);
         show(wave, rec || state == State.WORKING);
         show(label, state == State.ERROR || state == State.NOTICE);
-        show(retry, state == State.ERROR && audio != null);
+        show(retry, state == State.ERROR && take != null);
         show(done, free);
         show(bubble, state == State.IDLE || (rec && holding));
         bubble.setBackground(round(rec ? CORAL : DARK));
@@ -504,7 +441,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         label.setBackground(round(PAPER));
         label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(label, 0, 0);
-        retry = button(R.drawable.ic_dictation_retry, MINT, INK, "Try again", v -> { if (audio != null) transcribe(() -> null); });
+        retry = button(R.drawable.ic_dictation_retry, MINT, INK, "Try again", v -> { if (take != null) transcribe(); });
         done = button(R.drawable.ic_dictation_check, MINT, INK, "Done, type it", v -> finish());
         bubble = button(R.drawable.ic_dictation_mic, DARK, PAPER, "Speak to type. Hold to talk, drag to move", v -> start(false));
 
@@ -629,54 +566,5 @@ public class DictationService extends AccessibilityService implements SharedPref
         p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         p.y = snoozeY() - dp(20);
         wm.addView(snoozeTarget, p);
-    }
-
-    /** The waveform. While recording, each pair of bars follows one pitch band of the voice, as tall as that
-     *  band is loud. Drawn every frame, easing towards what the mic last heard, so it
-     *  flows instead of jumping. While transcribing, a slow ripple. */
-    private static final class Wave extends View {
-        private static final int BARS = VoiceBands.BANDS * 2 - 1;
-        /** Pitch band per bar, from the middle out: mixed, so neighbours differ as in a real waveform. */
-        private static final int[] BAND = {2, 0, 3, 1, 4, 6, 5, 7};
-        private static final float RISE_MS = 45, FALL_MS = 150;
-        private final float[] shown = new float[VoiceBands.BANDS];
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private Take take;
-        private boolean working;
-        private long last;
-
-        Wave(Context c) {
-            super(c);
-            paint.setColor(CORAL);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-        }
-
-        void listenTo(Take t) { take = t; java.util.Arrays.fill(shown, 0f); last = 0; invalidate(); }
-        void setWorking(boolean on) {
-            working = on;
-            setContentDescription(on ? "Typing it out" : "Listening");
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas c) {
-            long now = SystemClock.uptimeMillis();
-            float dt = last == 0 ? 16 : Math.min(100, now - last), w = getWidth(), h = getHeight();
-            last = now;
-            float[] heard = take == null ? null : take.levels;
-            for (int i = 0; i < shown.length; i++) {
-                float to = working ? 0.22f + 0.16f * (float) Math.sin(now / 160.0 - i * 0.9) : heard == null ? 0 : heard[i];
-                shown[i] += (to - shown[i]) * (1 - (float) Math.exp(-dt / (to > shown[i] ? RISE_MS : FALL_MS)));
-            }
-            float gap = w * 0.70f / (BARS - 1), thick = gap * 0.52f, tallest = h * 0.68f;
-            paint.setStrokeWidth(thick);
-            for (int i = 0; i < BARS; i++) {
-                int out = Math.abs(i - BARS / 2);
-                // The outline tapers to the ends, as a waveform's does; silence is a row of dots.
-                float taper = 1 - 0.4f * out / (BARS / 2f), half = Math.max(0.01f, (tallest * shown[working ? out : BAND[out]] * taper - thick) / 2), x = w * 0.15f + i * gap;
-                c.drawLine(x, h / 2 - half, x, h / 2 + half, paint);
-            }
-            if (isShown()) postInvalidateOnAnimation();
-        }
     }
 }

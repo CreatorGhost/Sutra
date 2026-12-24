@@ -41,17 +41,25 @@ export function DictationSetup({ onChange }: { onChange: () => void }) {
             Android calls this Accessibility access. Sutra uses it only to notice that a text field is open and to type your words there.
             It never keeps or sends what's on your screen, and the bubble stays hidden in password and number fields.
           </p>
-          <ol className="rr-steps">
-            <li><span className="rr-n">1</span>Open Accessibility settings and choose “Sutra voice typing” (often under Installed or Downloaded apps).</li>
-            <li><span className="rr-n">2</span>Turn on “Use Sutra voice typing” and allow it. Leave its “shortcut” off.</li>
-          </ol>
-          <div className="rr-actions">
-            <button className="btn sm primary" onClick={() => void run(() => dictation.openAccessibility())}><ExternalLink size={13} /> Agree and open settings</button>
-          </div>
-          {d.mayBeRestricted && (
-            <p className="rr-note">
-              Switch greyed out? Try it once, then open <button className="link-btn" onClick={() => void run(() => dictation.openAppInfo())}>Sutra's app info</button>, tap ⋮ at the top right and choose “Allow restricted settings”.
-            </p>
+          {d.restricted ? (
+            <>
+              <p className="rr-note">Android first blocks this for any app that didn't come from the Play Store, so there's one extra step. You only do it once.</p>
+              <ol className="rr-steps">
+                <li><span className="rr-n">1</span>Open Sutra's app info, tap ⋮ at the top right and choose “Allow restricted settings”. No ⋮? Try step 2 once, let Android refuse, then come back.</li>
+                <li><span className="rr-n">2</span>Open Accessibility, choose “Sutra voice typing” and turn it on.</li>
+              </ol>
+              <div className="rr-actions">
+                <button className="btn sm primary" onClick={() => void run(() => dictation.openAppInfo())}><ExternalLink size={13} /> 1. App info</button>
+                <button className="btn sm" onClick={() => void run(() => dictation.openAccessibility())}><ExternalLink size={13} /> 2. Agree and open Accessibility</button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="rr-note">Choose “Sutra voice typing” (often under Installed or Downloaded apps) and turn it on.</p>
+              <div className="rr-actions">
+                <button className="btn sm primary" onClick={() => void run(() => dictation.openAccessibility())}><ExternalLink size={13} /> Agree and open settings</button>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -186,6 +194,15 @@ export function DictationSection({ toast }: SectionProps) {
           </Row>
         )}
       </Group>
+
+      {d.running && (
+        <Group label="Payments and banking" hint="Many bank and UPI apps stop working while an app from outside the Play Store has Accessibility access.">
+          <SwitchRow title="Turn off in payment apps" desc="The bubble switches itself off when one opens, and a notification takes you back to turn it on." checked={d.offInPayApps} onChange={(v) => void set({ offInPayApps: v })} />
+          <Row title="Turn off now" desc="If a payment app still complains.">
+            <button className="btn sm" onClick={() => void dictation.turnOff().then((s) => { setD(s); toast("The bubble is off"); }).catch((e) => toast(friendlyError(e)))}>Turn off</button>
+          </Row>
+        </Group>
+      )}
 
       <Group label="Say it, get it formatted"><div className="set-row stack"><ShorthandList /></div></Group>
 

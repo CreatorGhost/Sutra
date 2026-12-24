@@ -92,7 +92,14 @@
 }
 .mac-paste input:focus { border-color: var(--accent); }
 .mac-error { color: var(--rec); }
-.qr-sheet { position: fixed; inset: 0; z-index: 1000; background: #000; display: grid; place-items: center; }
+.qr-sheet { position: fixed; inset: 0; z-index: 1000; background: #000; display: grid; place-items: center; overflow: hidden; touch-action: none; }
+.qr-zoom {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--sab, 0px) + 92px); width: min(320px, calc(100% - 40px));
+  display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 999px; background: rgba(0, 0, 0, 0.55);
+}
+.qr-zoom .icon-btn { width: 44px; height: 44px; color: #fff; background: none; border: 0; }
+.qr-zoom .icon-btn:disabled { opacity: 0.4; }
+.qr-zoom input { flex: 1; min-width: 0; height: 44px; accent-color: #fff; touch-action: none; }
 .qr-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .qr-frame {
   position: relative; width: min(68vw, 300px); aspect-ratio: 1; border-radius: 18px;
