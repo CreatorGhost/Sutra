@@ -2,6 +2,7 @@ import { Capacitor } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import { Keyboard, KeyboardResize, KeyboardStyle } from "@capacitor/keyboard";
 import { StatusBar, Style } from "@capacitor/status-bar";
+import { dictation } from "./dictation";
 
 function isLightTheme(): boolean {
   return document.documentElement.getAttribute("data-theme") === "light";
@@ -23,6 +24,7 @@ export async function syncNativeChrome(page: boolean = onPage): Promise<void> {
       // The bar takes the colour of what's under it: the meeting list (sidebar) or a page (panel).
       const color = getComputedStyle(document.documentElement).getPropertyValue(page ? "--panel" : "--sidebar").trim() || (light ? "#ffffff" : "#111113");
       await StatusBar.setBackgroundColor({ color });
+      await dictation.barColor({ color });
     }
   } catch {
     /* Native chrome support is best-effort per platform/plugin version. */

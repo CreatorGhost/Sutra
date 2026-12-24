@@ -30,6 +30,8 @@ interface DictationPlugin {
   requestMic(): Promise<unknown>;
   openAccessibility(): Promise<void>;
   openAppInfo(): Promise<void>;
+  /** The colour behind the status and navigation bars, "#rrggbb" (Android 15+). */
+  barColor(o: { color: string }): Promise<void>;
   /** Turn the bubble's accessibility service off (payments); turning it on again is up to the user. */
   turnOff(): Promise<DictationStatus>;
   history(): Promise<{ items: { at: number; text: string }[] }>;

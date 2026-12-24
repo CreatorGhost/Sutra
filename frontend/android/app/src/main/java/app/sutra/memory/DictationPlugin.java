@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -72,6 +73,17 @@ public class DictationPlugin extends Plugin {
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
+    }
+
+    /** Android 15+ draws the app behind the status and navigation bars and ignores their colours: paint what's
+     *  behind them instead. */
+    @PluginMethod
+    public void barColor(PluginCall call) {
+        final int color;
+        try { color = Color.parseColor(call.getString("color", "")); }
+        catch (IllegalArgumentException e) { call.reject("not a colour"); return; }
+        getActivity().runOnUiThread(() -> getActivity().getWindow().getDecorView().setBackgroundColor(color));
+        call.resolve();
     }
 
     /** Turns the accessibility service off, for apps (banks, UPI) that refuse to work while one is on. */
