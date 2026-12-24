@@ -51,6 +51,7 @@ export async function initDailyRecap(): Promise<void> {
         id: RECAP_NOTIF_ID,
         title: "Your daily recap",
         body,
+        isExactNotification: false, // a few minutes either way is fine; exact alarms send people to a settings page
         schedule: { on: parseHM(cfg.recap_time), repeats: true, allowWhileIdle: true },
       }],
     });
