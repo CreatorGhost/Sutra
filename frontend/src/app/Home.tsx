@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowRight, ArrowUpRight, AudioLines, Check, ChevronRight, Laptop, ListChecks, Mic, Sparkles } from "lucide-react";
+import { ArrowRight, ArrowUpRight, AudioLines, Check, ChevronRight, Laptop, ListChecks, Sparkles } from "lucide-react";
 import { useMac } from "../pairing/runtime";
 import { PairControls } from "./settings/MacSection";
 import { DictationLesson, DictationSetup, useDictation } from "./settings/DictationSection";
@@ -230,13 +230,10 @@ export function DictationWelcome({ onDone }: { onDone: () => void }) {
   return (
     <div className="scroll">
       <div className="setup phone-setup">
-        <div className="hero-mark">{ready ? <Check size={24} /> : <Mic size={24} />}</div>
-        <p className="hero-title">{ready ? "Voice typing is on. Try it" : "Speak instead of typing"}</p>
-        {!ready && <p className="hero-text">A small mic bubble appears whenever you open a text field, in any app. Tap it, speak, and Sutra types it for you.</p>}
         {ready
           ? <DictationLesson onDone={onDone} doneLabel="Start using Sutra" />
           : <>
-              <DictationSetup onChange={refresh} />
+              <DictationSetup one onChange={refresh} />
               <button className="set-disclosure phone-skip" onClick={onDone}>Not now</button>
             </>}
       </div>

@@ -32,6 +32,8 @@ final class DictationStore {
 
     boolean enabled() { return prefs.getBoolean("enabled", true); }
     boolean snoozed() { return prefs.getLong("snoozeUntil", 0) > System.currentTimeMillis(); }
+    /** The bubble has been on at least once, so Android's block for apps from a file is lifted. */
+    boolean wasOn() { return prefs.getBoolean("wasOn", false); }
     boolean offInPayApps() { return prefs.getBoolean("offInPayApps", true); }
     void snooze(boolean on) { prefs.edit().putLong("snoozeUntil", on ? System.currentTimeMillis() + SNOOZE_MS : 0).apply(); }
     String language() { return prefs.getString("language", Deepgram.HINGLISH); }
