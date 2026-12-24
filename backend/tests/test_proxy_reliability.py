@@ -182,6 +182,20 @@ async def test_saturated_transcribe_answers_503_retry_after(pc, monkeypatch):
     assert r.headers["retry-after"] == "5"
 
 
+async def test_a_trickling_upload_gives_its_place_back(pc, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(settings, "proxy_upload_timeout_s", 0.05)
+
+    async def trickle():
+        yield b'--xyz\r\nContent-Disposition: form-data; name="file"; filename="a.webm"\r\n\r\n'
+        await asyncio.sleep(5)
+
+    r = await pc.post("/transcribe", content=trickle(), headers={"content-type": "multipart/form-data; boundary=xyz"})
+    _assert_contract(r, 408, "upload_timeout", True)
+    assert proxy._transcribe_inflight == 0
+
+
 async def test_voiceprints_start_concurrently_with_stt(pc, monkeypatch):
     import app.services.voiceprint as vp
 

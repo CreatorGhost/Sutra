@@ -267,10 +267,14 @@ async def transcribe(request: Request, principal: Principal = Depends(require_us
 
 async def _transcribe(request: Request, principal: Principal, x_openai_key: str | None, cap: int):
     try:
-        form = await _limited(request, cap, perr.upload_too_large(settings.max_upload_mb)).form(
-            max_files=1, max_fields=16)
+        # Bounded: a client that trickles its upload must not keep a transcription place from others.
+        form = await asyncio.wait_for(
+            _limited(request, cap, perr.upload_too_large(settings.max_upload_mb)).form(max_files=1, max_fields=16),
+            timeout=settings.proxy_upload_timeout_s)
     except perr.ProxyError:
         raise
+    except (TimeoutError, asyncio.TimeoutError):
+        raise perr.upload_timeout()
     except Exception as e:
         log.info("transcribe: unreadable form body: %s", type(e).__name__)
         raise perr.bad_request("The upload couldn't be read.")
