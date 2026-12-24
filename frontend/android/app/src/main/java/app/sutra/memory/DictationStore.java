@@ -27,14 +27,30 @@ final class DictationStore {
     private static final int WORDS_MAX = 100; // Deepgram takes 500 tokens of key terms per request
 
     final SharedPreferences prefs;
+    final boolean fromPlay;
 
-    DictationStore(Context c) { prefs = c.getSharedPreferences("sutra_dictation", Context.MODE_PRIVATE); }
+    DictationStore(Context c) {
+        prefs = c.getSharedPreferences("sutra_dictation", Context.MODE_PRIVATE);
+        fromPlay = "com.android.vending".equals(installer(c));
+    }
+
+    @SuppressWarnings("deprecation") // the replacement is Android 11+
+    private static String installer(Context c) {
+        try { return c.getPackageManager().getInstallerPackageName(c.getPackageName()); }
+        catch (IllegalArgumentException e) { return null; }
+    }
 
     boolean enabled() { return prefs.getBoolean("enabled", true); }
     boolean snoozed() { return prefs.getLong("snoozeUntil", 0) > System.currentTimeMillis(); }
     /** The bubble has been on at least once, so Android's block for apps from a file is lifted. */
     boolean wasOn() { return prefs.getBoolean("wasOn", false); }
-    boolean offInPayApps() { return prefs.getBoolean("offInPayApps", true); }
+    /** Bank and UPI apps only object to accessibility apps from outside the Play Store. */
+    boolean offInPayApps() { return prefs.getBoolean("offInPayApps", !fromPlay); }
+
+    /** What last happened to the bubble's service: "on", "user" (its switch, or Android's floating shortcut
+     *  button), or "pay". Still "on" while Android says it's off = the phone stopped Sutra. */
+    String last() { return prefs.getString("last", null); }
+    void setLast(String what) { prefs.edit().putString("last", what).commit(); } // now: the process may be about to go
     void snooze(boolean on) { prefs.edit().putLong("snoozeUntil", on ? System.currentTimeMillis() + SNOOZE_MS : 0).apply(); }
     String language() { return prefs.getString("language", Deepgram.HINGLISH); }
     float size() { return prefs.getFloat("size", 1f); }

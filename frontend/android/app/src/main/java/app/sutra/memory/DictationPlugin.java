@@ -2,6 +2,7 @@ package app.sutra.memory;
 
 import android.Manifest;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInstaller;
@@ -9,6 +10,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -45,9 +47,15 @@ public class DictationPlugin extends Plugin {
 
     @PluginMethod
     public void status(PluginCall call) {
+        boolean on = DictationService.instance != null || listed(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         call.resolve(new JSObject()
             .put("supported", Build.VERSION.SDK_INT >= 26)
-            .put("running", DictationService.instance != null)
+            .put("running", on)
+            .put("whyOff", on ? null : whyOff())
+            .put("battery", batteryFree())
+            .put("shortcut", shortcutOn())
+            .put("brand", Build.MANUFACTURER.toLowerCase(java.util.Locale.ROOT))
+            .put("fromPlay", store.fromPlay)
             .put("mic", getPermissionState("mic") == PermissionState.GRANTED)
             .put("hasKey", store.apiKey() != null)
             .put("restricted", restricted())
@@ -72,6 +80,35 @@ public class DictationPlugin extends Plugin {
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
+    }
+
+    /** Is the bubble's service in one of Android's accessibility lists? */
+    private boolean listed(String setting) {
+        try {
+            String v = Settings.Secure.getString(getContext().getContentResolver(), setting);
+            return v != null && v.contains(getContext().getPackageName() + "/");
+        } catch (SecurityException e) {
+            return false; // not readable on this phone
+        }
+    }
+
+    /** Android's floating shortcut button for the service. A tap on it turns voice typing off. */
+    private boolean shortcutOn() { return listed("accessibility_button_targets"); }
+
+    /** "user", "pay", or "phone": stopped by the phone (battery saving, a cleaner, Force stop). Null: never on. */
+    private String whyOff() {
+        String last = store.last();
+        return "on".equals(last) ? "phone" : last;
+    }
+
+    private boolean batteryFree() {
+        PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+        return Build.VERSION.SDK_INT < 23 || pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
+    }
+
+    @PluginMethod
+    public void askBattery(PluginCall call) {
+        launch(call, new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.fromParts("package", getContext().getPackageName(), null)));
     }
 
     /** Turns the accessibility service off, for apps (banks, UPI) that refuse to work while one is on. */

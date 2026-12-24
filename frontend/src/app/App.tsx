@@ -12,7 +12,7 @@ import { DownloadChip } from "./DownloadChip";
 import { ErrorBoundary, reportError } from "./ErrorBoundary";
 import { useIntegrations } from "./integrations";
 import { DictationWelcome, Home, PhoneSetup, SetupPage } from "./Home";
-import { dictation, dictationAvailable } from "../lib/dictation";
+import { dictation, dictationAvailable, onDictationMaybeChanged, whyOffText } from "../lib/dictation";
 import { LiveView } from "./LiveView";
 import { RecorderProvider, useRecorder } from "./recorder";
 import { RECOVERED_NOTICE, recoverPendingAudio } from "../capture/pendingAudio";
@@ -22,7 +22,7 @@ import type { SectionId } from "./SettingsSheet";
 import { OPEN_PALETTE_EVENT, Sidebar } from "./Sidebar";
 import { useToast } from "./ui";
 import { AppBanner } from "./AppBanner";
-import { pushAppNotice } from "./notices";
+import { dismissAppNotice, pushAppNotice } from "./notices";
 import { matchesShortcut, RECORD_SHORTCUT } from "./platform";
 import { useMedia } from "./settings/kit";
 
@@ -78,6 +78,18 @@ function Shell() {
       setPairingSetup(!!(s as Record<string, unknown>)["setup_pairing"]);
     }).catch(() => setPairingSetup(true));
   }, [phone]);
+
+  // Android: the bubble was on and now isn't. Say why, with the way back.
+  useEffect(() => {
+    if (!dictationAvailable()) return;
+    const look = () => void dictation.status().then((d) => {
+      const why = d.running ? null : whyOffText(d.whyOff);
+      if (!why) { dismissAppNotice("dictation-off"); return; }
+      pushAppNotice({ id: "dictation-off", kind: "notice", text: why, action: { label: "Turn on", run: () => { setSettingsSection("dictation"); setSettingsOpen(true); } } });
+    }).catch(() => {});
+    look();
+    return onDictationMaybeChanged(look);
+  }, []);
 
   // Android: the mic bubble was tapped before voice typing was set up.
   useEffect(() => {
