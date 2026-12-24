@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Voice typing needs Android 8 (hint-text and focus APIs it relies on). -->
+    <bool name="dictation_supported">false</bool>
+</resources>

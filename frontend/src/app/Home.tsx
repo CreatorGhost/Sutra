@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowRight, ArrowUpRight, AudioLines, Check, CheckCircle2, Clock3, Laptop, Sparkles, Users } from "lucide-react";
+import { ArrowRight, ArrowUpRight, AudioLines, Check, CheckCircle2, Clock3, Laptop, Mic, Sparkles, Users } from "lucide-react";
 import { useMac } from "../pairing/runtime";
 import { PairControls } from "./settings/MacSection";
+import { DictationLesson, DictationSetup, useDictation } from "./settings/DictationSection";
 import { api } from "../local/sutra";
 import { desktop, type AgentStatus } from "../desktop/bridge";
 import { isAgentId } from "../shared/agentProtocol";
@@ -182,6 +183,28 @@ function weekStats(rows: any[], now = Date.now()): WeekStats {
   const min = Math.round(ms / 60000);
   const time = min < 1 ? "" : min < 60 ? `${min} min` : `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} m` : ""}`;
   return { meetings, time };
+}
+
+/** Android's second first-run screen: the mic bubble that types what you say into any app. Skippable. */
+export function DictationWelcome({ onDone }: { onDone: () => void }) {
+  const { d, refresh } = useDictation();
+  const ready = !!d && d.running && d.hasKey && d.mic;
+  useEffect(() => { if (d && !d.supported) onDone(); }, [d, onDone]);
+  return (
+    <div className="scroll">
+      <div className="setup phone-setup">
+        <div className="hero-mark">{ready ? <Check size={24} /> : <Mic size={24} />}</div>
+        <p className="hero-title">{ready ? "Voice typing is on. Try it" : "Speak instead of typing"}</p>
+        {!ready && <p className="hero-text">A small mic bubble appears whenever you open a text field, in any app. Tap it, speak, and Sutra types it for you.</p>}
+        {ready
+          ? <DictationLesson onDone={onDone} doneLabel="Start using Sutra" />
+          : <>
+              <DictationSetup onChange={refresh} />
+              <button className="set-disclosure phone-skip" onClick={onDone}>Not now</button>
+            </>}
+      </div>
+    </div>
+  );
 }
 
 /** The phone's first screen: pair with Sutra on the Mac (scan its code, or paste the link). The phone

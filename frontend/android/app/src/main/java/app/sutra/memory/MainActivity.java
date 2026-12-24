@@ -17,6 +17,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(ForegroundMicPlugin.class);
+        registerPlugin(DictationPlugin.class);
         super.onCreate(savedInstanceState);
 
         // (1) OS-level runtime permissions. RECORD_AUDIO is a "dangerous" permission and is NOT

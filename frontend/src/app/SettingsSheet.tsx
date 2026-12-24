@@ -1,5 +1,5 @@
 import { useEffect, useState, type ComponentType } from "react";
-import { ArrowLeft, Archive, Bell, Brain, ChevronRight, Laptop, Plug, Settings2, SlidersHorizontal, Smartphone, Sparkles, UserRound, Users, X } from "lucide-react";
+import { ArrowLeft, Archive, Bell, Brain, ChevronRight, Laptop, Mic, Plug, Settings2, SlidersHorizontal, Smartphone, Sparkles, UserRound, Users, X } from "lucide-react";
 import { api } from "../local/sutra";
 import { desktop } from "../desktop/bridge";
 import { useToast } from "./ui";
@@ -15,13 +15,15 @@ import { RecapSection } from "./settings/RecapSection";
 import { AdvancedSection } from "./settings/AdvancedSection";
 import { AccountSection } from "./settings/AccountSection";
 import { MacSection } from "./settings/MacSection";
+import { DictationSection } from "./settings/DictationSection";
+import { dictationAvailable } from "../lib/dictation";
 import "./settings/settings.css";
 
 function IntelligenceSection({ settings, put }: SectionProps) {
   return <Intelligence settings={settings} onChange={(p) => put({ ...p, setup_engines: true })} />;
 }
 
-export type SectionId = "general" | "mac" | "intelligence" | "people" | "context" | "connections" | "phones" | "backup" | "recap" | "advanced" | "account";
+export type SectionId = "general" | "mac" | "intelligence" | "people" | "context" | "connections" | "phones" | "backup" | "recap" | "advanced" | "account" | "dictation";
 const SECTIONS: { id: SectionId; label: string; icon: ComponentType<{ size?: number }>; view: ComponentType<SectionProps> }[] = [
   { id: "general", label: "General", icon: Settings2, view: GeneralSection },
   // Phone/web: pair with Sutra on a Mac, which then transcribes and writes the notes.
@@ -33,6 +35,8 @@ const SECTIONS: { id: SectionId; label: string; icon: ComponentType<{ size?: num
   // Pairing the phone app with this computer (it transcribes and writes notes for the phone).
   ...(desktop ? [{ id: "phones" as const, label: "Phones", icon: Smartphone, view: PhonesSection }] : []),
   { id: "backup", label: "Backup & restore", icon: Archive, view: BackupSection },
+  // Android only: iOS doesn't let an app type into other apps this way.
+  ...(dictationAvailable() ? [{ id: "dictation" as const, label: "Voice typing", icon: Mic, view: DictationSection }] : []),
   { id: "recap", label: "Daily recap", icon: Bell, view: RecapSection },
   { id: "advanced", label: "Advanced", icon: SlidersHorizontal, view: AdvancedSection },
   // Accounts, cloud sync and plans are phone/web only; the desktop app works without an account.

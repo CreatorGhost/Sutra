@@ -11,7 +11,8 @@ import { startPairingRuntime } from "../pairing/runtime";
 import { AskAll } from "./AskAll";
 import { DownloadChip } from "./DownloadChip";
 import { useIntegrations } from "./integrations";
-import { Home, PhoneSetup } from "./Home";
+import { DictationWelcome, Home, PhoneSetup } from "./Home";
+import { dictation, dictationAvailable } from "../lib/dictation";
 import { LiveView } from "./LiveView";
 import { MeetingView } from "./MeetingView";
 import { ProjectPage } from "./projects/ProjectPage";
@@ -50,9 +51,21 @@ function Shell() {
   // Phone, first run: connect to the Mac before anything else (skippable). Desktop never sees this.
   const phone = !desktop && Capacitor.isNativePlatform();
   const [pairingSetup, setPairingSetup] = useState<boolean | null>(phone ? null : true);
+  // Android, then: the mic bubble that types into any app. Shown once, also after updating to it.
+  const [dictationSetup, setDictationSetup] = useState(true);
   useEffect(() => {
-    if (phone) void api.getSettings().then((s) => setPairingSetup(!!(s as Record<string, unknown>)["setup_pairing"])).catch(() => setPairingSetup(true));
+    if (phone) void api.getSettings().then((s) => {
+      setDictationSetup(!dictationAvailable() || !!(s as Record<string, unknown>)["setup_dictation"]);
+      setPairingSetup(!!(s as Record<string, unknown>)["setup_pairing"]);
+    }).catch(() => setPairingSetup(true));
   }, [phone]);
+
+  // Android: the mic bubble was tapped before voice typing was set up.
+  useEffect(() => {
+    if (!dictationAvailable()) return;
+    const h = dictation.addListener("open", (e) => { setSettingsSection(e.section as SectionId); setSettingsOpen(true); });
+    return () => { void h.then((x) => x.remove()); };
+  }, []);
 
   // Desktop: the main process can deep-link us (pill "Open", tray).
   useEffect(() => desktop?.onNavigate((p) => nav(p)), [nav]);
@@ -106,6 +119,7 @@ function Shell() {
 
   if (pairingSetup === null) return null;
   if (!pairingSetup) return <PhoneSetup put={async (patch) => { await api.putSettings(patch); setPairingSetup(true); }} />;
+  if (!dictationSetup) return <DictationWelcome onDone={() => { setDictationSetup(true); void api.putSettings({ setup_dictation: true }); }} />;
 
   return (
     <div className={`shell${detail ? " detail" : ""}`}>
