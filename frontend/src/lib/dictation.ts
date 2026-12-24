@@ -22,6 +22,8 @@ export interface DictationStatus {
   enabled: boolean;
   /** Turn the bubble off by itself when a bank or payment app opens. */
   offInPayApps: boolean;
+  /** Keep a quiet permanent notification, so clearing all apps leaves the bubble alone. */
+  stayOn: boolean;
   snoozed: boolean;
   language: string;
   size: number;
@@ -30,7 +32,7 @@ export interface DictationStatus {
   snippets: Snippet[];
   keepHistory: boolean;
 }
-export type DictationPatch = Partial<Pick<DictationStatus, "enabled" | "offInPayApps" | "snoozed" | "language" | "size" | "words" | "snippets" | "keepHistory">>;
+export type DictationPatch = Partial<Pick<DictationStatus, "enabled" | "offInPayApps" | "stayOn" | "snoozed" | "language" | "size" | "words" | "snippets" | "keepHistory">>;
 
 interface DictationPlugin {
   status(): Promise<DictationStatus>;
