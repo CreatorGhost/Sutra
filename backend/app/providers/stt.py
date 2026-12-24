@@ -530,16 +530,25 @@ class FallbackStt:
         self.chain = chain
         self._byo = byo
 
-    def _key(self, name: str) -> str:
-        return f"{name}:byo" if (self._byo and name == "openai") else name
+    def _own_key(self, name: str) -> bool:
+        """The caller's own OpenAI key: its quota and validity say nothing about the provider's health, so
+        it neither trips the shared breaker nor is held back by it."""
+        return self._byo and name == "openai"
+
+    def _open(self, name: str) -> float:
+        return 0.0 if self._own_key(name) else breaker_open(name)
+
+    def _note(self, name: str, ok: bool) -> None:
+        if not self._own_key(name):
+            _record(name, ok)
 
     async def transcribe_diarize(self, audio, filename, content_type, prompt=None, multichannel=False) -> dict:
         last: UpstreamError | None = None
         open_for: list[float] = []
-        live = [(n, p) for n, p in self.chain if not breaker_open(self._key(n))]
+        live = [(n, p) for n, p in self.chain if not self._open(n)]
         for n, _p in self.chain:
-            if breaker_open(self._key(n)):
-                open_for.append(breaker_open(self._key(n)))
+            if self._open(n):
+                open_for.append(self._open(n))
                 log.info("stt: skipping %s (circuit open %.0fs)", n, open_for[-1])
         if not live:
             raise UpstreamError("unavailable", label="stt", retry_after=min(open_for) if open_for else None,
@@ -555,15 +564,14 @@ class FallbackStt:
                 ue = error_from_exception(e, f"stt-{name}")
                 if ue.kind in ("bad_request", "too_short"):
                     raise ue  # the audio is the problem; another engine won't fix it
-                if not (self._byo and name == "openai" and ue.kind == "auth"):
-                    _record(self._key(name), False)  # one user's bad BYO key mustn't trip it for others
+                self._note(name, False)
                 last = ue
                 log.warning("stt: %s failed (%s) after %.1fs%s", name, ue.kind, time.monotonic() - t0,
                             "" if is_last else " — falling back")
                 continue
             finally:
                 stt_retry_timeouts.reset(token)
-            _record(self._key(name), True)
+            self._note(name, True)
             empty = not (out.get("text") or "").strip() and not (out.get("segments") or [])
             if empty and not is_last:
                 silent = await asyncio.to_thread(is_silent, audio, content_type)

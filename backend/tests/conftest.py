@@ -13,6 +13,13 @@ from httpx import ASGITransport, AsyncClient
 
 from app.db import apply_schema, close_pool, get_pool, init_pool
 from app.main import app
+from app.ratelimit import reset_state as reset_rate_limits
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits():
+    """Every test signs up from the same address: don't let one test's attempts throttle the next."""
+    reset_rate_limits()
 
 
 @pytest_asyncio.fixture

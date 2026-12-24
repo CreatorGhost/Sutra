@@ -155,10 +155,11 @@ class Settings(BaseSettings):
     # /sync request-size cap (HTTP 413 over this).
     sync_max_mb: int = 50
 
-    # Rate-limit client identity: trust the first X-Forwarded-For hop (correct ONLY behind a reverse
-    # proxy that overwrites the header). Set false when the app is reachable directly, otherwise a
-    # client can rotate the header to dodge the auth rate limit.
+    # Rate-limit client identity behind a reverse proxy: the X-Forwarded-For entry your own proxies
+    # added, counted from the right (anything further left is whatever the client sent). 1 = one proxy;
+    # 2 = e.g. Cloudflare in front of Caddy. Set trust_forwarded_for false when the app is reachable directly.
     trust_forwarded_for: bool = True
+    trusted_proxy_hops: int = 1
 
     # Tier B (hosted, authenticated, multi-tenant). All OPTIONAL — unset => Tier B endpoints reject
     # with 503 (auth disabled), and the single-tenant server variant behaves exactly as before.

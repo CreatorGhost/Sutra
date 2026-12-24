@@ -367,6 +367,25 @@ def test_byo_key_counts_for_openai_fallback(isolated, monkeypatch):
     assert _chain_names(prov) == ["deepgram", "openai"] and isinstance(prov.chain[1][1], OpenAiStt)
 
 
+async def test_one_users_own_key_never_trips_the_breaker_for_others(isolated):
+    from app.providers.stt import FallbackStt, breaker_open
+
+    class Busy:
+        async def transcribe_diarize(self, *a, **k):
+            raise UpstreamError("busy", label="stt-openai")
+
+    class Fine:
+        async def transcribe_diarize(self, *a, **k):
+            return {"text": "hi", "duration": 1.0, "segments": []}
+
+    for _ in range(10):  # their account is out of quota
+        with pytest.raises(UpstreamError):
+            await FallbackStt([("openai", Busy())], byo=True).transcribe_diarize(b"a", "f.wav", "audio/wav")
+    assert not breaker_open("openai")
+    out = await FallbackStt([("openai", Fine())], byo=True).transcribe_diarize(b"a", "f.wav", "audio/wav")
+    assert out["text"] == "hi"
+
+
 # ── adapters on the shared retry helper ──────────────────────────────────────────────────
 async def test_deepgram_adapter_retries_and_types_errors(isolated, monkeypatch):
     from _rel import Recorder, json_resp, route
