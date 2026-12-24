@@ -75,6 +75,10 @@ def audio_too_short() -> ProxyError:
     return ProxyError(ErrorInfo(422, "audio_too_short", False, "The recording is too short to transcribe."))
 
 
+def upload_timeout() -> ProxyError:
+    return ProxyError(ErrorInfo(408, "upload_timeout", True, "The upload took too long. Please try again."))
+
+
 def bad_request(message: str) -> ProxyError:
     return ProxyError(ErrorInfo(422, "bad_request", False, message))
 

@@ -103,6 +103,7 @@ public class DictationService extends AccessibilityService implements SharedPref
         store.prefs.registerOnSharedPreferenceChangeListener(this);
         ContextCompat.registerReceiver(this, screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED);
         instance = this;
+        store.prefs.edit().putBoolean("wasOn", true).apply();
         getSystemService(NotificationManager.class).cancel(NOTIF_OFF);
         if (returnToApp) {
             returnToApp = false;

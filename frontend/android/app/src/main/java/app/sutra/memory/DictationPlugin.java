@@ -1,15 +1,14 @@
 package app.sutra.memory;
 
 import android.Manifest;
-import android.app.AppOpsManager;
 import android.content.ComponentName;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Process;
 import android.provider.Settings;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -63,14 +62,14 @@ public class DictationPlugin extends Plugin {
     }
 
     /** Android 13+ blocks Accessibility for an app installed from a file (not a store) until the user picks
-     *  "Allow restricted settings" in its app info. No app can lift this itself. */
+     *  "Allow restricted settings" in its app info. No app can lift that, or even ask whether it's lifted: go
+     *  by how Sutra was installed, and by whether the bubble has ever been on. */
     private boolean restricted() {
-        if (Build.VERSION.SDK_INT < 33) return false;
+        if (Build.VERSION.SDK_INT < 33 || store.wasOn()) return false;
         try {
-            AppOpsManager ops = (AppOpsManager) getContext().getSystemService(Context.APP_OPS_SERVICE);
-            int mode = ops.unsafeCheckOpNoThrow("android:access_restricted_settings", Process.myUid(), getContext().getPackageName());
-            return mode != AppOpsManager.MODE_ALLOWED && mode != AppOpsManager.MODE_DEFAULT;
-        } catch (RuntimeException e) {
+            int from = getContext().getPackageManager().getInstallSourceInfo(getContext().getPackageName()).getPackageSource();
+            return from == PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE || from == PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE;
+        } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
     }

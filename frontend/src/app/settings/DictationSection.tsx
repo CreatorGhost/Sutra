@@ -1,7 +1,7 @@
 // Settings → Voice typing (Android): turn on the mic bubble that types what you say into any app, and the
 // words, snippets and history that go with it. DictationSetup is also the first-run checklist's row.
 import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, Mic, Plus, Trash2, X } from "lucide-react";
+import { Check, Copy, KeyRound, Mic, Plus, Trash2, X } from "lucide-react";
 import { dictation, onDictationMaybeChanged, type DictationPatch, type DictationStatus, type Snippet } from "../../lib/dictation";
 import { friendlyError } from "../ui";
 import { Group, Row, SwitchRow, copy, type SectionProps } from "./kit";
@@ -14,8 +14,8 @@ export function useDictation() {
   return { d, setD, refresh };
 }
 
-/** What's left to do before the bubble works, one step at a time. */
-export function DictationSetup({ onChange }: { onChange: () => void }) {
+/** What's left to do before the bubble works. `one`: the first-run screen, a single step at a time, centred. */
+export function DictationSetup({ onChange, one = false }: { onChange: () => void; one?: boolean }) {
   const { d, setD } = useDictation();
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -32,54 +32,54 @@ export function DictationSetup({ onChange }: { onChange: () => void }) {
   });
   const askMic = () => run(async () => { await dictation.requestMic(); setD(await dictation.status()); onChange(); });
 
-  return (
-    <div className="dict-setup">
-      {!d.running && (
-        <div className="dict-step">
-          <b>Turn on the bubble</b>
-          <p className="rr-note">
-            Android calls this Accessibility access. Sutra uses it only to notice that a text field is open and to type your words there.
-            It never keeps or sends what's on your screen, and the bubble stays hidden in password and number fields.
-          </p>
-          {d.restricted ? (
-            <>
-              <p className="rr-note">Android first blocks this for any app that didn't come from the Play Store, so there's one extra step. You only do it once.</p>
-              <ol className="rr-steps">
-                <li><span className="rr-n">1</span>Open Sutra's app info, tap ⋮ at the top right and choose “Allow restricted settings”. No ⋮? Try step 2 once, let Android refuse, then come back.</li>
-                <li><span className="rr-n">2</span>Open Accessibility, choose “Sutra voice typing” and turn it on.</li>
-              </ol>
-              <div className="rr-actions">
-                <button className="btn sm primary" onClick={() => void run(() => dictation.openAppInfo())}><ExternalLink size={13} /> 1. App info</button>
-                <button className="btn sm" onClick={() => void run(() => dictation.openAccessibility())}><ExternalLink size={13} /> 2. Agree and open Accessibility</button>
-              </div>
-            </>
-          ) : (
-            <>
-              <p className="rr-note">Choose “Sutra voice typing” (often under Installed or Downloaded apps) and turn it on.</p>
-              <div className="rr-actions">
-                <button className="btn sm primary" onClick={() => void run(() => dictation.openAccessibility())}><ExternalLink size={13} /> Agree and open settings</button>
-              </div>
-            </>
-          )}
-        </div>
-      )}
-      {!d.hasKey && (
-        <form className="dict-step" onSubmit={(e) => { e.preventDefault(); if (key.trim()) void saveKey(); }}>
-          <b>Add your Deepgram key</b>
-          <p className="rr-note">Deepgram turns your speech into text. Make a key at console.deepgram.com and paste it here. It's kept encrypted on this phone, and what you dictate is sent to Deepgram with it.</p>
-          <div className="mac-paste">
-            <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Deepgram API key" aria-label="Deepgram API key" autoComplete="off" autoCapitalize="off" spellCheck={false} />
-            <button className="btn sm primary" disabled={busy || !key.trim()}>{busy ? "Checking…" : "Save"}</button>
+  const small = one ? "" : " sm";
+  const steps = [
+    // The disclosure Google Play asks for: what the access is for, in the app, with a tap to agree.
+    !d.running && {
+      id: "bubble", icon: <Mic size={24} />, title: "Speak instead of typing",
+      text: <>A mic bubble appears in any text field. Sutra uses Accessibility access only to see that a field is open and type your words in it. It never saves or sends your screen.</>,
+      body: d.restricted ? (
+        <>
+          <div className="actions">
+            <button className={`btn${small} primary`} onClick={() => void run(() => dictation.openAppInfo())}>1. Allow in App info</button>
+            <button className={`btn${small}`} onClick={() => void run(() => dictation.openAccessibility())}>2. Agree and turn on</button>
           </div>
+          <p className="dict-hint">In App info, tap ⋮ then “Allow restricted settings”. If ⋮ isn't there, do step 2 first, then come back.</p>
+        </>
+      ) : (
+        <>
+          <div className="actions"><button className={`btn${small} primary`} onClick={() => void run(() => dictation.openAccessibility())}>Agree and turn on</button></div>
+          <p className="dict-hint">Choose “Sutra voice typing” and switch it on.</p>
+        </>
+      ),
+    },
+    !d.hasKey && {
+      id: "key", icon: <KeyRound size={24} />, title: "Add your Deepgram key",
+      text: <>Deepgram turns what you dictate into text. Get a key at console.deepgram.com. It stays encrypted on this phone.</>,
+      body: (
+        <form className="dict-key" onSubmit={(e) => { e.preventDefault(); if (key.trim()) void saveKey(); }}>
+          <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Paste your key" aria-label="Deepgram API key" autoComplete="off" autoCapitalize="off" spellCheck={false} />
+          <button className={`btn${small} primary`} disabled={busy || !key.trim()}>{busy ? "Checking…" : "Save"}</button>
         </form>
-      )}
-      {!d.mic && (
-        <div className="dict-step">
-          <b>Allow the microphone</b>
-          <div className="rr-actions"><button className="btn sm primary" onClick={() => void askMic()}>Allow microphone</button></div>
-        </div>
-      )}
-      {d.running && d.hasKey && d.mic && <p className="rr-note"><Check size={13} /> All set. Open any text field and tap the mic bubble.</p>}
+      ),
+    },
+    !d.mic && {
+      id: "mic", icon: <Mic size={24} />, title: "Allow the microphone", text: <>So Sutra can hear you when you tap the bubble.</>,
+      body: <div className="actions"><button className={`btn${small} primary`} onClick={() => void askMic()}>Allow microphone</button></div>,
+    },
+  ].filter((x) => !!x);
+
+  return (
+    <div className={`dict-setup${one ? " one" : ""}`}>
+      {(one ? steps.slice(0, 1) : steps).map((x) => (
+        <section key={x.id} className="dict-step">
+          {one && <div className="hero-mark">{x.icon}</div>}
+          {one ? <h1 className="hero-title">{x.title}</h1> : <b>{x.title}</b>}
+          <p className={one ? "hero-text" : "rr-note"}>{x.text}</p>
+          {x.body}
+        </section>
+      ))}
+      {!steps.length && <p className="rr-note"><Check size={13} /> All set. Open any text field and tap the mic bubble.</p>}
       {err && <p className="rr-err" role="alert">{err}</p>}
     </div>
   );
@@ -88,15 +88,15 @@ export function DictationSetup({ onChange }: { onChange: () => void }) {
 const LESSONS = [
   {
     title: "Tap to talk", say: "Kal milte hain, around five",
-    how: "Tap the box so your keyboard opens, then tap the mic bubble. Speak, then tap ✓. Your words are typed for you.",
+    how: "Tap the box, then the mic bubble. Speak, then tap ✓.",
   },
   {
     title: "Hold to talk", say: "I'm on my way",
-    how: "For something short, press and hold the bubble, speak, and let go. No ✓ needed.",
+    how: "Hold the bubble, speak, and let go.",
   },
   {
     title: "Say it, get it formatted", say: "Rahul at the rate gmail dot com",
-    how: "Sutra writes emails, links and names in code the way you'd type them.",
+    how: "Emails, links and code come out the way you'd type them.",
   },
 ] as const;
 
@@ -112,10 +112,10 @@ const SHORTHAND = [
   ["hashtag launch", "#launch"],
 ] as const;
 
-export function ShorthandList() {
+export function ShorthandList({ first }: { first?: number }) {
   return (
     <dl className="dict-short">
-      {SHORTHAND.map(([say, get]) => <div key={say}><dt>“{say}”</dt><dd>{get}</dd></div>)}
+      {SHORTHAND.slice(0, first).map(([say, get]) => <div key={say}><dt>“{say}”</dt><dd>{get}</dd></div>)}
     </dl>
   );
 }
@@ -132,9 +132,9 @@ export function DictationLesson({ onDone, doneLabel }: { onDone: () => void; don
   const next = () => { if (last) onDone(); else { setStep(step + 1); setText(""); setTried(false); } };
   return (
     <div className="dict-lesson">
-      <div className="faint">{step + 1} of {LESSONS.length}</div>
-      <b>{l.title}</b>
-      <p className="rr-note">{l.how}</p>
+      <div className="hero-mark"><Mic size={24} /></div>
+      <h1 className="hero-title">{l.title}</h1>
+      <p className="hero-text">{l.how}</p>
       <textarea className="dict-area" key={step} rows={2} value={text} onChange={(e) => change(e.target.value)} placeholder={`Tap here, then say “${l.say}”`} aria-label={`${l.title}: practice box`} />
       <p className="dict-tried" role="status">{tried ? <><Check size={14} /> That's it.</> : null}</p>
       {step === 0 && (
@@ -144,11 +144,10 @@ export function DictationLesson({ onDone, doneLabel }: { onDone: () => void; don
           <li><span className="dl-ic mint"><Check size={15} /></span>Type it</li>
         </ul>
       )}
-      {step === 1 && <p className="rr-note"><Mic size={13} /> In the way? Drag the bubble anywhere along the edges, or drop it at the bottom to hide it for 10 minutes.</p>}
-      {last && <ShorthandList />}
-      <div className="rr-actions">
-        <button className={`btn${tried ? " primary" : ""}`} onClick={next}>{last ? doneLabel : tried ? "Next" : "Skip this one"}</button>
-      </div>
+      {step === 1 && <p className="dict-hint">In the way? Drag it aside, or drop it at the bottom to hide it for 10 minutes.</p>}
+      {last && <ShorthandList first={4} />}
+      <div className="actions"><button className={`btn${tried || last ? " primary" : ""}`} onClick={next}>{last ? doneLabel : tried ? "Next" : "Skip"}</button></div>
+      <div className="dict-dots" role="img" aria-label={`Step ${step + 1} of ${LESSONS.length}`}>{LESSONS.map((x, i) => <i key={x.title} className={i === step ? "on" : undefined} />)}</div>
     </div>
   );
 }

@@ -141,6 +141,7 @@ class Settings(BaseSettings):
     proxy_max_rerank_docs: int = 200         # /rerank docs per call
     # Max /transcribe requests processed at once by this process; beyond it → 503 + Retry-After.
     proxy_max_concurrent_transcribe: int = 24
+    proxy_upload_timeout_s: float = 120.0    # an upload may hold one of those places this long (30 MB at 2 Mbit/s)
     # Max in-flight text-channel upstream calls (extract/chat/embed/rerank) for this process.
     llm_max_concurrency: int = 32
     # Bound on the proxy's entitlement/runtime-settings DB lookups. On timeout we fail OPEN.
