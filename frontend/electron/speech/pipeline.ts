@@ -35,7 +35,9 @@ function recognizerConfig(a: AsrConfig, threads: number): object {
   const f = a.files;
   switch (a.family) {
     case "qwen3-asr":
-      return { featConfig: { sampleRate: SR, featureDim: 128 }, modelConfig: { qwen3Asr: { convFrontend: f.convFrontend, encoder: f.encoder, decoder: f.decoder, tokenizer: f.tokenizer }, tokens: "", ...common } };
+      // The defaults (128 new tokens) cut a phrase's text short once someone talks for ~20 s without a
+      // pause — the longest phrase the VAD hands over. 256 covers that, Hindi included.
+      return { featConfig: { sampleRate: SR, featureDim: 128 }, modelConfig: { qwen3Asr: { convFrontend: f.convFrontend, encoder: f.encoder, decoder: f.decoder, tokenizer: f.tokenizer, maxNewTokens: 256, maxTotalLen: 768 }, tokens: "", ...common } };
     case "whisper":
       return { featConfig: { sampleRate: SR, featureDim: 80 }, modelConfig: { whisper: { encoder: f.encoder, decoder: f.decoder, language: a.whisperLanguage, task: a.whisperTask, tailPaddings: -1 }, tokens: f.tokens, ...common } };
     case "transducer":

@@ -28,7 +28,7 @@ import { detectAgents, forgetEngineFailures, runAgent, setEnabledEngines, warmUp
 import { mcpInstall, mcpRemove, mcpSnippet, mcpStatus, type McpClientId } from "./mcpConnect";
 import { cancelSpeechDownload, deleteSpeechModel, downloadSpeechModel, probeSpeechRuntime, speechStatus, transcribeSpeech, warmSpeech } from "./speech/service";
 import { registerAudioSpoolIpc } from "./audioSpoolIpc";
-import { installCrashGuards, reloadOnCrash, syncPowerSave } from "./recordingGuard";
+import { installCrashGuards, logMain, reloadOnCrash, syncPowerSave } from "./recordingGuard";
 import { initPairing, stopPairing } from "./pairing";
 import { grantedWorkspace, registerProjectFolderIpc } from "./projectFolders";
 import { registerRecordingIpc } from "./recordings";
@@ -76,6 +76,17 @@ if (!app.isPackaged && !SMOKE) {
   app.commandLine.appendSwitch("remote-allow-origins", "*");
 }
 
+// The pill's page died: bring it back. (The main window: reloadOnCrash, which also finishes its recording.)
+let pillReloads: number[] = [];
+app.on("render-process-gone", (_e, wc, d) => {
+  if (quitting || d.reason === "clean-exit" || wc !== pillWin?.webContents) return;
+  logMain(`the pill's page stopped (${d.reason}, code ${d.exitCode})`);
+  const now = Date.now();
+  pillReloads = [...pillReloads.filter((t) => now - t < 60_000), now];
+  if (pillReloads.length > 3) return; // crashing on load: don't loop
+  setTimeout(() => { if (!wc.isDestroyed()) wc.reload(); }, 400);
+});
+
 // ---- preferences (main-process owned so detection works before any window loads) -------------------
 
 interface Prefs { detectMeetings: boolean; autoStop: boolean; enabledEngines: AgentId[] | null; captureScreen: boolean; theme: "light" | "dark" | null; trayHintShown: boolean }
@@ -103,7 +114,6 @@ interface RecorderSnapshot {
   status: "idle" | "starting" | "recording" | "processing";
   startedAt?: number | null;
   app?: string | null;
-  level?: number;
   conversationId?: number | null;
   error?: string | null;
   askProject?: boolean;
@@ -233,6 +243,8 @@ function createMainWindow(): void {
       appendFileSync(logFile, `${new Date().toISOString()} ${level === 3 ? "ERROR" : "WARN"} ${message}${source ? ` (${source.split("/").pop()}:${line})` : ""}\n`);
     } catch { /* logging must never break the app */ }
   });
+  win.on("unresponsive", () => logMain(`the main window stopped responding (recorder ${recorder.status})`));
+  win.webContents.on("did-finish-load", () => { detectionSent = ""; }); // a fresh page: tell it again
 
   // System-audio loopback for meeting capture: getDisplayMedia in the renderer is fulfilled with the
   // whole-system LOOPBACK audio and no picker. Electron requires a video source, which the renderer
@@ -440,11 +452,16 @@ function pillState(): { mode: PillMode; app?: string | null; service?: string; i
   return { ...base, mode: "hidden" };
 }
 
+/** What the main window was last told about the detected call (sent again only when it changes). */
+let detectionSent = "";
+
 function pushPill(): void {
   const st = pillState();
-  mainWin?.webContents.send("sutra:detection", { active: detection.active, visible: detection.visible && prefs.detectMeetings });
+  const det = { active: detection.active, visible: detection.visible && prefs.detectMeetings };
+  const key = JSON.stringify(det);
+  if (key !== detectionSent && mainWin && !mainWin.isDestroyed()) { detectionSent = key; mainWin.webContents.send("sutra:detection", det); }
   refreshTray();
-  if (!pillWin) return;
+  if (!pillWin || pillWin.isDestroyed()) return;
   pillWin.webContents.send("sutra:pill:state", st);
   const was = lastPillMode;
   lastPillMode = st.mode;
@@ -533,9 +550,15 @@ function trayImage(): Electron.NativeImage {
   return nativeImage.createEmpty();
 }
 
+/** The tray menu as last built: rebuilding it on every state push churned native menus all recording long. */
+let trayKey = "";
+
 function refreshTray(): void {
   if (!tray) return;
   const rec = recorder.status === "recording" || recorder.status === "starting";
+  const key = `${rec}|${detection.active?.app ?? ""}|${pillHidden && recorder.status !== "idle"}|${prefs.detectMeetings}|${prefs.autoStop}`;
+  if (key === trayKey) return;
+  trayKey = key;
   tray.setToolTip(rec ? "Sutra — recording" : detection.active ? `Sutra — ${detection.active.app} in call` : "Sutra");
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: "Open Sutra", click: () => showMain() },
@@ -594,6 +617,12 @@ function registerIpc(): void {
   ipcMain.handle("sutra:prefs:set", (_e, patch: Partial<Prefs>) => setPrefs(patch ?? {}));
   ipcMain.handle("sutra:detection:get", () => ({ active: detection.active, visible: detection.visible && prefs.detectMeetings }));
   ipcMain.on("sutra:recorder:state", (_e, snap: RecorderSnapshot) => onRecorderState(snap ?? { status: "idle" }));
+  // Errors the windows caught (a screen that failed to draw, a rejected promise) — for main.log.
+  ipcMain.on("sutra:log", (_e, kind: unknown, text: unknown) => logMain(`page:${String(kind).slice(0, 40)} ${String(text).slice(0, 4000)}`));
+  // The live level goes straight to the pill's meter — nothing else (tray, main window) hears about it.
+  ipcMain.on("sutra:recorder:level", (_e, v: unknown) => {
+    if (pillWin && !pillWin.isDestroyed() && pillWin.isVisible()) pillWin.webContents.send("sutra:pill:level", Math.max(0, Math.min(1, Number(v) || 0)));
+  });
   // Notch island: take clicks only while the pointer is over it.
   // Live assist: Copy in the pill (the suggested answer), without focusing any window.
   ipcMain.on("sutra:pill:copy", (_e, text: unknown) => {

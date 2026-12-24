@@ -35,13 +35,10 @@ export function reloadOnCrash(win: BrowserWindow, onGone: (reason: string) => vo
     if (recent.length > 3) { console.error("[sutra] the renderer keeps crashing — not reloading again"); return; }
     setTimeout(() => { if (!win.isDestroyed()) win.webContents.reload(); }, 500);
   });
-  win.webContents.on("unresponsive", () => console.warn("[sutra] the app window stopped responding"));
 }
 
-/** Log, don't die: Electron's default for an uncaught main-process error is a modal dialog — and a
- *  recording in the renderer depends on this process staying up. */
 /** Main-process problems go to <logs>/main.log too (starts over past 1 MB): a packaged app's console goes nowhere. */
-function logMain(text: string): void {
+export function logMain(text: string): void {
   try {
     const dir = app.getPath("logs"), f = join(dir, "main.log");
     mkdirSync(dir, { recursive: true });
@@ -50,6 +47,8 @@ function logMain(text: string): void {
   } catch { /* never break the app */ }
 }
 
+/** Log, don't die: Electron's default for an uncaught main-process error is a modal dialog — and a
+ *  recording in the renderer depends on this process staying up. */
 export function installCrashGuards(): void {
   process.on("uncaughtException", (err) => {
     console.error("[sutra] uncaught error in the main process:", err);

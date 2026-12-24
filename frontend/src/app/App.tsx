@@ -9,6 +9,7 @@ import { pairingActive } from "../pairing/model";
 import { syncNativeChrome } from "../lib/nativeChrome";
 import { startPairingRuntime } from "../pairing/runtime";
 import { DownloadChip } from "./DownloadChip";
+import { ErrorBoundary, reportError } from "./ErrorBoundary";
 import { useIntegrations } from "./integrations";
 import { DictationWelcome, Home, PhoneSetup, SetupPage } from "./Home";
 import { dictation, dictationAvailable } from "../lib/dictation";
@@ -42,7 +43,9 @@ const CommandPalette = named(() => import("./palette/CommandPalette"), "CommandP
 export default function App() {
   return (
     <RecorderProvider>
-      <Shell />
+      <ErrorBoundary scope="app">
+        <Shell />
+      </ErrorBoundary>
     </RecorderProvider>
   );
 }
@@ -81,6 +84,15 @@ function Shell() {
     if (!dictationAvailable()) return;
     const h = dictation.addListener("open", (e) => { setSettingsSection(e.section as SectionId); setSettingsOpen(true); });
     return () => { void h.then((x) => x.remove()); };
+  }, []);
+
+  // Errors nothing caught (a failed promise, an exception in a handler) go to the log, not into the void.
+  useEffect(() => {
+    const onError = (e: ErrorEvent) => reportError("error", e.error ?? e.message);
+    const onRejection = (e: PromiseRejectionEvent) => reportError("unhandled-rejection", e.reason);
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => { window.removeEventListener("error", onError); window.removeEventListener("unhandledrejection", onRejection); };
   }, []);
 
   // Desktop: the main process can deep-link us (pill "Open", tray).
@@ -176,6 +188,7 @@ function Shell() {
       <Sidebar onOpenSettings={() => { setSettingsSection(undefined); setSettingsOpen(true); }} banner={bannerInSidebar ? <AppBanner /> : null} />
       <main className="pane">
         {!bannerInSidebar && <AppBanner />}
+        <ErrorBoundary scope="screen" resetKey={pathname}>
         <Suspense fallback={<div className="route-loading" aria-busy="true" />}>
           <Routes>
             <Route path="/" element={<Home />} />
@@ -191,6 +204,7 @@ function Shell() {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
+        </ErrorBoundary>
       </main>
       {settingsOpen && <Suspense fallback={null}><SettingsSheet initialSection={settingsSection} onClose={() => setSettingsOpen(false)} /></Suspense>}
       {paletteOpen && <Suspense fallback={null}><CommandPalette onClose={() => setPaletteOpen(false)}

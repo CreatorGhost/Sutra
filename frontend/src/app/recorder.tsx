@@ -585,13 +585,13 @@ export function RecorderProvider({ children }: { children: ReactNode }) {
     return () => { delete (window as any).__sutraRecorder; };
   }, [start, stop]);
 
-  // Desktop: publish the snapshot the pill + tray render — on every state change, and with the level
-  // ~8×/s while recording (rounded, so small jitter isn't sent). The level never goes through React state.
-  const publish = useCallback((lvl: number) => {
+  // Desktop: publish the snapshot the pill + tray render, only when it changes. The level goes separately,
+  // straight to the pill's meter, and never through React state.
+  const publish = useCallback(() => {
     const s = stateRef.current;
     const sug = getSuggestion();
     desktop?.recorder.publish({
-      status: s.status, startedAt: s.startedAt, app: s.app, level: lvl,
+      status: s.status, startedAt: s.startedAt, app: s.app,
       conversationId: s.lastConversationId, error: s.error, askProject: s.askProject,
       ask: getPillAsk(),
       suggestion: sug.choice === "auto" ? null : { id: sug.choice, name: sug.name ?? "No project" },
@@ -600,26 +600,24 @@ export function RecorderProvider({ children }: { children: ReactNode }) {
   }, []);
   const publishKey = `${state.askProject}|${state.status}|${state.startedAt}|${state.app}|${state.lastConversationId}|${state.error}|${state.projectName}`;
   useEffect(() => {
-    publish(levelStore.get());
+    publish();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [publishKey]);
   // A question for the pill, or a new default project: tell the pill now.
   useEffect(() => {
-    const again = () => publish(levelStore.get());
-    const a = subscribePillAsk(again), b = subscribeSuggestion(again);
+    const a = subscribePillAsk(publish), b = subscribeSuggestion(publish);
     return () => { a(); b(); };
   }, [publish]);
   useEffect(() => {
-    if (state.capture !== "recording") { level.current = 0; levelStore.set(0); return; }
+    if (state.capture !== "recording") { level.current = 0; levelStore.set(0); desktop?.recorder.level?.(0); return; }
     let sent = -1;
     const t = setInterval(() => {
-      const v = level.current;
+      const v = Math.round(level.current * 200) / 200; // rounded, so small jitter sends nothing
       levelStore.set(v);
-      const q = Math.round(v * 200);
-      if (q !== sent) { sent = q; publish(v); }
+      if (v !== sent) { sent = v; desktop?.recorder.level?.(v); }
     }, 125);
     return () => clearInterval(t);
-  }, [state.capture, publish]);
+  }, [state.capture]);
 
   const value = useMemo(() => ({ state, start, startRecording: start, setProject, stop, clearError, dismiss, cancelStart, answerProject, switchScreen }),
     [state, start, setProject, stop, clearError, dismiss, cancelStart, answerProject, switchScreen]);

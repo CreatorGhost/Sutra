@@ -35,9 +35,11 @@ contextBridge.exposeInMainWorld(
     }),
     recorder: Object.freeze({
       publish: (snapshot: unknown) => ipcRenderer.send("sutra:recorder:state", snapshot),
+      level: (v: number) => ipcRenderer.send("sutra:recorder:level", v),
     }),
     pill: Object.freeze({
       onState: (cb: (s: unknown) => void) => listen("sutra:pill:state", cb),
+      onLevel: (cb: (v: number) => void) => listen("sutra:pill:level", cb),
       action: (type: "record" | "stop" | "dismiss" | "open" | "hide" | "pick") => ipcRenderer.send("sutra:pill:action", { type }),
       resize: (width: number) => ipcRenderer.send("sutra:pill:resize", width),
       hover: (on: boolean) => ipcRenderer.send("sutra:pill:hover", on === true),
@@ -148,5 +150,7 @@ contextBridge.exposeInMainWorld(
       save: (json: string, filename: string) => ipcRenderer.invoke("sutra:backup:save", json, filename),
     }),
     onNavigate: (cb: (path: string) => void) => listen("sutra:navigate", cb),
+    // Errors for the app's log file (<logs>/main.log).
+    log: (kind: string, text: string) => ipcRenderer.send("sutra:log", String(kind), String(text).slice(0, 4000)),
   }),
 );
