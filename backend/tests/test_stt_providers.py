@@ -279,8 +279,11 @@ async def test_transcribe_chunked_forwards_multichannel_flag(monkeypatch):
     # Stub the network single-call; keep the real transcribe_chunked + partial binding.
     monkeypatch.setattr(DeepgramStt, "_transcribe_one", fake_listen)
     monkeypatch.setattr(ac, "_HAVE_FFMPEG", True)
+    monkeypatch.setattr(ac, "_MIN_BYTES_PER_S", 0)  # tiny fake audio must still take the probe path
+    # prep() → (duration, [(start, length, own_start, own_end, wav_bytes), ...])
     monkeypatch.setattr(ac.asyncio, "to_thread",
-                        lambda fn, *a, **k: _immediate((100.0, [(0.0, b"w0"), (50.0, b"w1")])))
+                        lambda fn, *a, **k: _immediate((100.0, [(0.0, 50.0, 0.0, 50.0, b"w0"),
+                                                                (50.0, 50.0, 50.0, 100.0, b"w1")])))
 
     out = await dg.transcribe_diarize(b"stereo", "m.wav", "audio/wav", multichannel=True)
     assert seen == [True, True]  # both windows received the flag

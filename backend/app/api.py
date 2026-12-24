@@ -25,6 +25,9 @@ OVERRIDABLE = [
     "rank_half_life_days", "rank_rrf_k", "rank_recency", "rerank", "search_topn",
     "search_prefetch", "entity_sim_threshold", "recap_enabled", "recap_to", "recap_time",
     "retention_days",
+    # Live STT switch: the proxy re-reads these from the settings row every PROXY_SETTINGS_REFRESH_S
+    # (see proxy._LIVE_KEYS), e.g. UPDATE settings SET data = data || '{"stt_provider":"openai"}' WHERE id=1;
+    "stt_provider", "stt_fallback_provider",
 ]
 
 

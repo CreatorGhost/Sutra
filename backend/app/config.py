@@ -34,6 +34,20 @@ class Settings(BaseSettings):
     # normalizes to the same {text, duration, segments:[{speaker,start,end,text}]} contract,
     # so nothing downstream (metering, voiceprints, the frontend) changes.
     stt_provider: str = "deepgram"  # openai | deepgram | sarvam | mock (env/runtime-overridable)
+    # Secondary STT engine tried when the primary fails transiently (timeout, 5xx, 429, connection,
+    # bad/expired key) or returns nothing for audio that isn't silent. "auto" = the first OTHER
+    # implemented provider whose key is configured (deepgram → openai → sarvam order); "none"
+    # disables fallback; or name one explicitly. Logged server-side only — never in a response.
+    stt_fallback_provider: str = "auto"
+    # Per-provider circuit breaker: after this many consecutive transient failures the provider is
+    # skipped for stt_breaker_cooldown_s, so an outage costs one timeout, not one per request.
+    stt_breaker_threshold: int = 3
+    stt_breaker_cooldown_s: float = 60.0
+    # Hard budget for one /transcribe request (all retries + fallback). Kept under the client's 180s.
+    stt_request_deadline_s: float = 170.0
+    # Process-wide cap on in-flight upstream STT calls per provider (rate limits are per ACCOUNT,
+    # not per request). 0 = the provider's built-in default (openai 8, deepgram 16, sarvam 4).
+    stt_account_concurrency: int = 0
     # Deepgram (Nova-3). `multi` = Hindi/English code-switching. Diarization is an add-on.
     # Deepgram transcribes IN-LANGUAGE (no native translate); Hindi→English stays downstream.
     deepgram_api_key: str = ""
@@ -86,8 +100,10 @@ class Settings(BaseSettings):
     # Entity resolution
     entity_sim_threshold: float = 0.86
 
-    # Recap email
-    recap_enabled: bool = True
+    # Recap email. OFF by default: the job (services/recap.py) predates multi-tenancy — it summarizes
+    # EVERY user's memories into one rollup under the system user and emails it to a single RECAP_TO
+    # address (and sends all of it to the LLM daily). Only enable on a single-user deployment.
+    recap_enabled: bool = False
     recap_to: str = ""
     recap_time: str = "08:00"
     smtp_host: str = ""
@@ -114,6 +130,35 @@ class Settings(BaseSettings):
     # Transition flag: keep accepting the legacy shared secret alongside per-user Bearer JWTs
     # (old APKs baked the secret in). Flip false after the account cutover (plan §5.1 / Phase 4).
     proxy_accept_shared_secret: bool = True
+    # Shared-secret callers are not plan-gated (they meter under the system user), so they get a
+    # conservative per-client-IP budget instead: requests/minute across the AI endpoints and audio
+    # seconds per UTC day. 0 disables the respective cap.
+    proxy_secret_rate_per_min: int = 120
+    proxy_secret_daily_audio_seconds: int = 6 * 3600
+    # Per-request size caps on the text channels (abuse/cost bound; 413/422 over these).
+    proxy_max_text_body_kb: int = 1024       # /extract, /chat, /embed, /rerank JSON body
+    proxy_max_embed_texts: int = 256         # /embed texts per call
+    proxy_max_rerank_docs: int = 200         # /rerank docs per call
+    # Max /transcribe requests processed at once by this process; beyond it → 503 + Retry-After.
+    proxy_max_concurrent_transcribe: int = 24
+    # Max in-flight text-channel upstream calls (extract/chat/embed/rerank) for this process.
+    llm_max_concurrency: int = 32
+    # Bound on the proxy's entitlement/runtime-settings DB lookups. On timeout we fail OPEN.
+    proxy_db_timeout_s: float = 2.0
+    # How often the proxy re-reads the runtime-settings DB row (live STT kill switch). 0 = never.
+    proxy_settings_refresh_s: float = 30.0
+
+    # Database timeouts (asyncpg): connect timeout for new pool connections and the default
+    # per-statement timeout, so an unreachable/stalled database can't hang a request forever.
+    db_connect_timeout_s: float = 5.0
+    db_command_timeout_s: float = 30.0
+    # /sync request-size cap (HTTP 413 over this).
+    sync_max_mb: int = 50
+
+    # Rate-limit client identity: trust the first X-Forwarded-For hop (correct ONLY behind a reverse
+    # proxy that overwrites the header). Set false when the app is reachable directly, otherwise a
+    # client can rotate the header to dodge the auth rate limit.
+    trust_forwarded_for: bool = True
 
     # Tier B (hosted, authenticated, multi-tenant). All OPTIONAL — unset => Tier B endpoints reject
     # with 503 (auth disabled), and the single-tenant server variant behaves exactly as before.

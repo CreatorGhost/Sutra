@@ -218,6 +218,9 @@ class _SpyStt:
                 "segments": [{"speaker": "Me", "start": 0.0, "end": 1.0, "text": "ok"}]}
 
 
+_AUDIO = b"x" * 2048  # over the 1 KB audio_too_short floor
+
+
 async def test_transcribe_multichannel_form_field_threads_to_provider(proxy_client, client, _db, monkeypatch):
     import app.proxy as proxy
 
@@ -226,14 +229,14 @@ async def test_transcribe_multichannel_form_field_threads_to_provider(proxy_clie
 
     # Omitting the field preserves today's behavior (default False).
     _SpyStt.last_multichannel = None
-    r = await proxy_client.post("/transcribe", files={"file": ("a.webm", b"xx", "audio/webm")},
+    r = await proxy_client.post("/transcribe", files={"file": ("a.webm", _AUDIO, "audio/webm")},
                                 headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert _SpyStt.last_multichannel is False
 
     # multichannel=true reaches the provider with the flag set.
     _SpyStt.last_multichannel = None
-    r = await proxy_client.post("/transcribe", files={"file": ("a.webm", b"xx", "audio/webm")},
+    r = await proxy_client.post("/transcribe", files={"file": ("a.webm", _AUDIO, "audio/webm")},
                                 data={"multichannel": "true"}, headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert _SpyStt.last_multichannel is True

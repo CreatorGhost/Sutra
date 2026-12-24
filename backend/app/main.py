@@ -22,6 +22,7 @@ from .mcp_server import mcp
 from .mcp_write_settings import router as mcp_write_settings_router
 from .oauth import oauth_router, oauth_schema_sql
 from .oauth.oconfig import google_creds, facebook_creds, public_url
+from .providers.upstream import UpstreamError
 from .scheduler import start_scheduler, stop_scheduler
 from .sync import router as sync_router
 
@@ -172,6 +173,15 @@ async def _provider_error(request: Request, exc: httpx.HTTPStatusError):
     status = 422 if code == 400 else 502
     log.warning("AI provider error %s on %s", code, request.url.path)
     return JSONResponse(status_code=status, content={"detail": f"AI provider error ({code})"})
+
+
+@app.exception_handler(UpstreamError)
+async def _upstream_error(request: Request, exc: UpstreamError):
+    # The shared provider plumbing (providers/upstream.py) raises this typed error instead of raw
+    # httpx exceptions; keep the same statuses as the handlers above.
+    status = 422 if exc.kind == "bad_request" else (504 if exc.kind == "timeout" else 502)
+    log.warning("AI provider %s (%s) on %s", exc.kind, exc.status, request.url.path)
+    return JSONResponse(status_code=status, content={"detail": f"AI provider error ({exc.kind})"})
 
 
 @app.exception_handler(httpx.RequestError)

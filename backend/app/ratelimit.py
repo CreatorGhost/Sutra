@@ -34,9 +34,21 @@ def _consume(key: str, now: float, bucket: str = "auth") -> int | None:
     return None
 
 
+def _trust_forwarded_for() -> bool:
+    try:
+        from .config import settings
+
+        return bool(settings.trust_forwarded_for)
+    except Exception:
+        return True
+
+
 def _client_ip(request) -> str:
     # Behind the reverse proxy the real client is the first X-Forwarded-For hop; else the socket peer.
-    fwd = request.headers.get("x-forwarded-for")
+    # TRUST_FORWARDED_FOR (default true, as before) must be turned off when the app is reachable
+    # WITHOUT a header-overwriting reverse proxy in front — otherwise any client can pick its own
+    # rate-limit key by sending a fresh X-Forwarded-For on every request.
+    fwd = request.headers.get("x-forwarded-for") if _trust_forwarded_for() else None
     if fwd:
         return fwd.split(",")[0].strip()
     return request.client.host if request.client else "unknown"

@@ -42,6 +42,8 @@ _APP_AUDIENCES = (None, "sutra-app")
 _AI_CALL_KINDS = ("extract", "chat", "embed", "rerank")
 
 _ENTITLEMENT_TTL_S = 60          # plan/usage snapshot cache (plan §5.2)
+_SNAPSHOT_CAP = 5_000            # bound on cached per-user snapshots (expired ones evicted first)
+_DB_TIMEOUT_BACKOFF_S = 15.0     # after a lookup times out, skip the DB for this long (fail open)
 _FLUSH_INTERVAL_S = 5            # metering batch insert cadence (plan §5.3)
 _BUFFER_CAP = 10_000             # hard memory bound; overflow drops oldest (logged)
 
@@ -187,14 +189,33 @@ async def _load_snapshot(user_id: str) -> dict | None:
     }
 
 
+def _cache_snapshot(user_id: str, snap: dict) -> None:
+    now = time.monotonic()
+    if user_id not in _snapshots and len(_snapshots) >= _SNAPSHOT_CAP:
+        for k in [k for k, (exp, _) in _snapshots.items() if exp <= now]:
+            del _snapshots[k]
+        while len(_snapshots) >= _SNAPSHOT_CAP:  # still full: drop the oldest insertions
+            del _snapshots[next(iter(_snapshots))]
+    _snapshots.pop(user_id, None)
+    _snapshots[user_id] = (now + _ENTITLEMENT_TTL_S, snap)
+
+
 async def get_snapshot(user_id: str, *, fresh: bool = False) -> dict | None:
+    """Cached plan/usage snapshot. The DB lookup is bounded by PROXY_DB_TIMEOUT_S: a stalled or
+    unreachable database fails OPEN (None) instead of stalling the request."""
+    global _db_down_until
     if not fresh:
         hit = _snapshots.get(user_id)
         if hit and hit[0] > time.monotonic():
             return hit[1]
-    snap = await _load_snapshot(user_id)
+    try:
+        snap = await asyncio.wait_for(_load_snapshot(user_id), timeout=max(0.1, settings.proxy_db_timeout_s))
+    except asyncio.TimeoutError:
+        _db_down_until = time.monotonic() + _DB_TIMEOUT_BACKOFF_S
+        log.warning("entitlement lookup timed out after %.1fs — failing open", settings.proxy_db_timeout_s)
+        return None
     if snap is not None:
-        _snapshots[user_id] = (time.monotonic() + _ENTITLEMENT_TTL_S, snap)
+        _cache_snapshot(user_id, snap)
     return snap
 
 
@@ -290,6 +311,56 @@ async def stop_flusher() -> None:
     await flush_metering()  # final drain so a clean shutdown loses nothing
 
 
+# ---------------------------------------------------------------------------
+# Shared-secret budget. Legacy X-Sutra-Secret callers are not plan-gated (they meter under the
+# system user with no caps), so give them a conservative per-client-IP rate + daily audio budget.
+# In-process only (same ceiling as ratelimit.py: per worker, resets on restart).
+# ---------------------------------------------------------------------------
+_secret_hits: dict[str, list[float]] = {}
+_secret_audio: dict[str, tuple[str, float]] = {}  # ip -> (utc day, seconds used)
+_SECRET_KEYS_CAP = 10_000
+
+
+def _today() -> str:
+    return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+
+def check_secret_caps(principal: Principal, client_ip: str, kind: str) -> float | None:
+    """Return retry-after seconds when a shared-secret caller is over budget, else None (and
+    records the hit). Other principals are never limited here."""
+    if principal.source != "secret":
+        return None
+    now = time.monotonic()
+    per_min = int(settings.proxy_secret_rate_per_min or 0)
+    if per_min > 0:
+        if len(_secret_hits) > _SECRET_KEYS_CAP:
+            _secret_hits.clear()
+        hits = _secret_hits.setdefault(client_ip, [])
+        hits[:] = [t for t in hits if t > now - 60.0]
+        if len(hits) >= per_min:
+            return max(1.0, 60.0 - (now - hits[0]))
+        hits.append(now)
+    if kind == "transcribe":
+        cap = int(settings.proxy_secret_daily_audio_seconds or 0)
+        day, used = _secret_audio.get(client_ip, (_today(), 0.0))
+        if day == _today() and cap > 0 and used >= cap:
+            utc_now = dt.datetime.now(dt.timezone.utc)
+            tomorrow = dt.datetime.combine(utc_now.date() + dt.timedelta(days=1), dt.time(), dt.timezone.utc)
+            return max(60.0, (tomorrow - utc_now).total_seconds())
+    return None
+
+
+def record_secret_audio(principal: Principal, client_ip: str, seconds: float) -> None:
+    if principal.source != "secret" or seconds <= 0:
+        return
+    if len(_secret_audio) > _SECRET_KEYS_CAP:
+        _secret_audio.clear()
+    day, used = _secret_audio.get(client_ip, (_today(), 0.0))
+    if day != _today():
+        day, used = _today(), 0.0
+    _secret_audio[client_ip] = (day, used + seconds)
+
+
 def mem_usage_view() -> dict:
     """The legacy demo /usage map (anon + shared-secret callers, zero-DB deployments)."""
     return _mem_usage
@@ -301,4 +372,6 @@ def reset_state() -> None:
     _snapshots.clear()
     _buffer.clear()
     _mem_usage.clear()
+    _secret_hits.clear()
+    _secret_audio.clear()
     _db_down_until = 0.0

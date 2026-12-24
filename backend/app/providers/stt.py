@@ -2,7 +2,12 @@
 
 STT is decoupled from the LLM provider: chat/extract/embed/rerank always stay on OpenAI, but
 transcription can be routed to OpenAI, Deepgram, Sarvam, or the mock by flipping
-``settings.stt_provider`` (env ``STT_PROVIDER`` or the runtime-settings DB row — live, no redeploy).
+``settings.stt_provider`` (env ``STT_PROVIDER``, or the runtime-settings DB row ``settings.data``
+which the proxy re-reads every ``PROXY_SETTINGS_REFRESH_S`` — a live kill switch, no redeploy).
+
+Reliability: ``get_stt_provider(..., with_fallback=True)`` wraps the primary in ``FallbackStt``
+(primary → configured secondary, per-provider circuit breaker). Every adapter uses the shared
+pooled HTTP client + retry helper in ``upstream.py`` and a timeout scaled to the window's length.
 
 Every provider returns the SAME normalized contract so nothing downstream changes::
 
@@ -20,14 +25,23 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from typing import Protocol
 
-import httpx
-
 from ..config import get_runtime_settings
-from .audio_chunk import _ext, split_stereo_channels, transcribe_chunked
+from .audio_chunk import _ext, is_silent, split_stereo_channels, stt_timeout, transcribe_chunked
 from .mock_provider import MockProvider
 from .openai_provider import OpenAIProvider
+from .upstream import (
+    UpstreamError,
+    error_from_exception,
+    get_client,
+    json_or_raise,
+    raise_for_status,
+    request_with_retry,
+    slot,
+    stt_retry_timeouts,
+)
 
 log = logging.getLogger("sutra.stt")
 
@@ -76,16 +90,21 @@ class OpenAiStt:
     than ~10 min so it never hits OpenAI's 25 MB / ~23 min ceiling. Honors an optional per-request
     BYO key (the enterprise power-user path the proxy already had)."""
 
+    NAME = "openai"
     MAX_SECONDS = 600   # 10-min windows: ~19 MB as 16 kHz wav, well under the 25 MB cap
     CONCURRENCY = 3
+    ACCOUNT_CONCURRENCY = 8
 
     def __init__(self, byo_key: str | None = None) -> None:
         self._p = OpenAIProvider()
+        self.byo = bool(byo_key)
         if byo_key:
             self._p._headers = {"Authorization": f"Bearer {byo_key}"}
 
     async def _transcribe_one(self, audio, filename, content_type, prompt=None) -> dict:
-        return await self._p.transcribe_diarize(audio, filename, content_type, prompt=prompt)
+        async with slot("stt-openai", _account_slots(self)):
+            return await self._p.transcribe_diarize(audio, filename, content_type, prompt=prompt,
+                                                    timeout=stt_timeout(len(audio)))
 
     async def transcribe_diarize(self, audio, filename, content_type, prompt=None, multichannel=False) -> dict:
         # OpenAI has no stereo/multichannel STT, so the flag is accepted (uniform signature) but ignored.
@@ -101,8 +120,10 @@ class DeepgramStt:
     IN-LANGUAGE (it has no native speech-translation), so any Hindi→English step stays downstream
     exactly as today."""
 
+    NAME = "deepgram"
     MAX_SECONDS = 1800   # Deepgram handles 2 GB natively; chunk only very long audio for memory
     CONCURRENCY = 4
+    ACCOUNT_CONCURRENCY = 16
 
     def __init__(self) -> None:
         s = get_runtime_settings()
@@ -120,7 +141,7 @@ class DeepgramStt:
         one = functools.partial(self._transcribe_one, multichannel=multichannel)
         return await transcribe_chunked(one, audio, filename, content_type, prompt,
                                         max_seconds=self.MAX_SECONDS, concurrency=self.CONCURRENCY,
-                                        label="deepgram")
+                                        label="deepgram", channels=2 if multichannel else 1)
 
     def _build_params(self, multichannel: bool = False) -> dict:
         params = {
@@ -148,11 +169,13 @@ class DeepgramStt:
         }
         log.info("deepgram transcribe: model=%s language=%s diarize=%s",
                  self._model, self._language, self._diarize)
-        async with httpx.AsyncClient(base_url=self._base, headers=headers, timeout=600.0) as c:
-            resp = await c.post("/v1/listen", params=params, content=audio)
-            resp.raise_for_status()
-            body = resp.json()
-        return self._normalize(body, multichannel=multichannel)
+        async with slot("stt-deepgram", _account_slots(self)):
+            resp = await request_with_retry(get_client(self._base), "POST", "/v1/listen", label="stt-deepgram",
+                                            timeout=stt_timeout(len(audio)), attempts=3,
+                                            retry_timeouts=stt_retry_timeouts.get(),
+                                            params=params, headers=headers, content=audio)
+        raise_for_status(resp, "stt-deepgram")
+        return self._normalize(json_or_raise(resp, "stt-deepgram"), multichannel=multichannel)
 
     @staticmethod
     def _normalize(body: dict, multichannel: bool = False) -> dict:
@@ -222,8 +245,10 @@ class SarvamStt:
     separates speakers per turn downstream.
     """
 
+    NAME = "sarvam"
     MAX_SECONDS = 28   # sync endpoint hard-caps at 30s → window everything below it
     CONCURRENCY = 2    # stay under the per-account rate limit (~60 req/min on Starter)
+    ACCOUNT_CONCURRENCY = 4
 
     def __init__(self) -> None:
         s = get_runtime_settings()
@@ -279,11 +304,13 @@ class SarvamStt:
         files = {"file": (filename, audio, content_type or "application/octet-stream")}
         headers = {"api-subscription-key": self._key}
         log.info("sarvam transcribe: model=%s mode=%s language=%s", self._model, self._mode, self._language)
-        async with httpx.AsyncClient(base_url=self._base, headers=headers, timeout=180.0) as c:
-            resp = await c.post("/speech-to-text", data=data, files=files)
-            resp.raise_for_status()
-            body = resp.json()
-        return self._normalize(body)
+        async with slot("stt-sarvam", _account_slots(self)):
+            resp = await request_with_retry(get_client(self._base), "POST", "/speech-to-text", label="stt-sarvam",
+                                            timeout=stt_timeout(len(audio)), attempts=3,
+                                            retry_timeouts=stt_retry_timeouts.get(),
+                                            data=data, files=files, headers=headers)
+        raise_for_status(resp, "stt-sarvam")
+        return self._normalize(json_or_raise(resp, "stt-sarvam"))
 
     @staticmethod
     def _normalize(body: dict) -> dict:
@@ -304,6 +331,8 @@ class SarvamBatchStt:
 
     Needs the optional `sarvamai` SDK (lazy-imported). Live-validation pending a Sarvam credit top-up.
     """
+
+    NAME = "sarvam_batch"
 
     def __init__(self) -> None:
         s = get_runtime_settings()
@@ -381,6 +410,8 @@ class SarvamBatchStt:
 class MockStt:
     """Deterministic scripted conversation — no network, no key, no audio touched."""
 
+    NAME = "mock"
+
     def __init__(self) -> None:
         self._p = MockProvider()
 
@@ -388,16 +419,180 @@ class MockStt:
         return await self._p.transcribe_diarize(audio, filename, content_type)
 
 
-def get_stt_provider(byo_openai_key: str | None = None) -> SttProvider:
-    """Return the configured STT provider. Constructed fresh per call (cheap) so a runtime
-    ``stt_provider`` change takes effect immediately, with no process restart."""
-    name = (get_runtime_settings().stt_provider or "openai").lower()
+def _account_slots(p) -> int:
+    n = int(getattr(get_runtime_settings(), "stt_account_concurrency", 0) or 0)
+    return n if n > 0 else int(getattr(p, "ACCOUNT_CONCURRENCY", 8))
+
+
+_IMPLEMENTED = ("openai", "deepgram", "sarvam", "sarvam_batch", "mock")
+_AUTO_FALLBACK_ORDER = ("deepgram", "openai", "sarvam")  # batch/mock are never auto-picked
+
+
+def _canonical(name: str | None) -> str:
+    n = (name or "openai").strip().lower().replace("-", "_")
+    return n if n in _IMPLEMENTED else "openai"  # unknown / unset falls back to openai (never crashes)
+
+
+def provider_has_key(name: str, byo_openai_key: str | None = None) -> bool:
+    """Is the provider's credential configured? (mock needs none.)"""
+    s = get_runtime_settings()
+    name = _canonical(name)
+    if name == "mock":
+        return True
+    if name == "openai":
+        k = byo_openai_key or s.openai_api_key or ""
+        return bool(k) and not k.startswith("sk-REPLACE")
+    if name == "deepgram":
+        return bool(s.deepgram_api_key)
+    return bool(s.sarvam_api_key)  # sarvam / sarvam_batch
+
+
+def _build(name: str, byo_openai_key: str | None) -> SttProvider:
     if name == "deepgram":
         return DeepgramStt()
     if name == "sarvam":
         return SarvamStt()
-    if name in ("sarvam_batch", "sarvam-batch"):
+    if name == "sarvam_batch":
         return SarvamBatchStt()
     if name == "mock":
         return MockStt()
     return OpenAiStt(byo_openai_key)  # default: openai (honors optional per-request BYO key)
+
+
+def fallback_name(primary: str, byo_openai_key: str | None = None) -> str | None:
+    """The secondary STT provider for ``primary`` per ``stt_fallback_provider`` (or None)."""
+    want = str(getattr(get_runtime_settings(), "stt_fallback_provider", "auto") or "auto").strip().lower()
+    if want in ("none", "off", "false", "0", ""):
+        return None
+    if want != "auto":
+        name = _canonical(want)
+        return name if name != primary and provider_has_key(name, byo_openai_key) else None
+    for name in _AUTO_FALLBACK_ORDER:
+        if name != primary and provider_has_key(name, byo_openai_key):
+            return name
+    return None
+
+
+# ── circuit breaker (process-wide, per provider) ─────────────────────────────────────────
+class _Breaker:
+    __slots__ = ("fails", "open_until")
+
+    def __init__(self) -> None:
+        self.fails = 0
+        self.open_until = 0.0
+
+
+_breakers: dict[str, _Breaker] = {}
+
+
+def _breaker(key: str) -> _Breaker:
+    b = _breakers.get(key)
+    if b is None:
+        b = _breakers[key] = _Breaker()
+    return b
+
+
+def breaker_open(key: str) -> float:
+    """Seconds left while ``key`` is short-circuited (0 when closed / half-open trial allowed)."""
+    b = _breakers.get(key)
+    if b is None:
+        return 0.0
+    return max(0.0, b.open_until - time.monotonic())
+
+
+def _record(key: str, ok: bool) -> None:
+    b = _breaker(key)
+    if ok:
+        b.fails, b.open_until = 0, 0.0
+        return
+    s = get_runtime_settings()
+    b.fails += 1
+    threshold = max(1, int(getattr(s, "stt_breaker_threshold", 3) or 3))
+    if b.fails >= threshold:
+        b.open_until = time.monotonic() + float(getattr(s, "stt_breaker_cooldown_s", 60.0) or 60.0)
+        log.warning("stt circuit OPEN for %s after %d consecutive failures", key, b.fails)
+
+
+def reset_breakers() -> None:
+    """Test hook."""
+    _breakers.clear()
+
+
+class FallbackStt:
+    """Primary → secondary STT, with a circuit breaker per provider.
+
+    Falls through on transient failures (timeout, 5xx, 429, connection), on a bad/expired/
+    out-of-credit key (auth), and on an EMPTY transcript for audio that isn't silent. Bad input
+    (400 / too short) is not retried elsewhere — the audio itself is the problem. A provider whose
+    breaker is open is skipped; if every provider is short-circuited the request fails fast."""
+
+    def __init__(self, chain: list[tuple[str, SttProvider]], byo: bool = False) -> None:
+        self.chain = chain
+        self._byo = byo
+
+    def _key(self, name: str) -> str:
+        return f"{name}:byo" if (self._byo and name == "openai") else name
+
+    async def transcribe_diarize(self, audio, filename, content_type, prompt=None, multichannel=False) -> dict:
+        last: UpstreamError | None = None
+        open_for: list[float] = []
+        live = [(n, p) for n, p in self.chain if not breaker_open(self._key(n))]
+        for n, _p in self.chain:
+            if breaker_open(self._key(n)):
+                open_for.append(breaker_open(self._key(n)))
+                log.info("stt: skipping %s (circuit open %.0fs)", n, open_for[-1])
+        if not live:
+            raise UpstreamError("unavailable", label="stt", retry_after=min(open_for) if open_for else None,
+                                detail="all STT providers short-circuited")
+        for pos, (name, prov) in enumerate(live):
+            is_last = pos == len(live) - 1
+            token = stt_retry_timeouts.set(is_last)
+            t0 = time.monotonic()
+            try:
+                out = await prov.transcribe_diarize(audio, filename, content_type, prompt=prompt,
+                                                    multichannel=multichannel)
+            except Exception as e:
+                ue = error_from_exception(e, f"stt-{name}")
+                if ue.kind in ("bad_request", "too_short"):
+                    raise ue  # the audio is the problem; another engine won't fix it
+                if not (self._byo and name == "openai" and ue.kind == "auth"):
+                    _record(self._key(name), False)  # one user's bad BYO key mustn't trip it for others
+                last = ue
+                log.warning("stt: %s failed (%s) after %.1fs%s", name, ue.kind, time.monotonic() - t0,
+                            "" if is_last else " — falling back")
+                continue
+            finally:
+                stt_retry_timeouts.reset(token)
+            _record(self._key(name), True)
+            empty = not (out.get("text") or "").strip() and not (out.get("segments") or [])
+            if empty and not is_last:
+                silent = await asyncio.to_thread(is_silent, audio, content_type)
+                if not silent:
+                    log.warning("stt: %s returned an empty transcript for non-silent audio — falling back", name)
+                    continue
+            log.info("stt: answered by %s in %.1fs%s", name, time.monotonic() - t0,
+                     " (fallback)" if pos > 0 or len(live) < len(self.chain) else "")
+            return out
+        if last is None:  # every provider answered empty for non-silent audio
+            return {"text": "", "duration": 0.0, "segments": []}
+        raise last
+
+
+def get_stt_provider(byo_openai_key: str | None = None, with_fallback: bool = False) -> SttProvider:
+    """Return the configured STT provider. Constructed fresh per call (cheap) so a runtime
+    ``stt_provider`` change takes effect without a restart. ``with_fallback=True`` (what /transcribe
+    uses) wraps it in ``FallbackStt`` with the configured secondary; a primary whose key is missing
+    is skipped outright so it doesn't cost a guaranteed 401 per request."""
+    name = _canonical(get_runtime_settings().stt_provider)
+    primary = _build(name, byo_openai_key)
+    if not with_fallback:
+        return primary
+    chain: list[tuple[str, SttProvider]] = []
+    if provider_has_key(name, byo_openai_key):
+        chain.append((name, primary))
+    fb = fallback_name(name, byo_openai_key)
+    if fb:
+        chain.append((fb, _build(fb, byo_openai_key)))
+    if not chain:
+        chain.append((name, primary))  # nothing configured: let it fail with the provider's own error
+    return FallbackStt(chain, byo=bool(byo_openai_key))
